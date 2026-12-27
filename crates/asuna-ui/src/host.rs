@@ -46,11 +46,20 @@ pub struct DesktopUiHost {
 impl DesktopUiHost {
     /// Initializes OLE, system tray icon, and hidden speech bubble / sticky note windows.
     pub fn new(icon_path: &Path, bubble_duration_ms: u64) -> Result<Self, UiError> {
+        Self::new_with_title(icon_path, "Shimeji (Rust)", bubble_duration_ms)
+    }
+
+    /// Initializes the UI host with a custom tray tooltip / persona name.
+    pub fn new_with_title(
+        icon_path: &Path,
+        tray_tooltip: &str,
+        bubble_duration_ms: u64,
+    ) -> Result<Self, UiError> {
         crate::drop_target::init_ole();
         let (tx, rx) = mpsc::channel();
         let bubble_window = LayeredWindow::create(WindowRole::SpeechBubble, tx.clone(), false)?;
         let sticky_window = LayeredWindow::create(WindowRole::StickyNote, tx.clone(), false)?;
-        let tray = TrayIcon::create(icon_path, "Shimeji-Asuna (Rust)", tx.clone()).ok();
+        let tray = TrayIcon::create(icon_path, tray_tooltip, tx.clone()).ok();
 
         Ok(Self {
             font: FontRenderer::load_system_bold(),

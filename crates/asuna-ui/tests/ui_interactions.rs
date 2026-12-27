@@ -164,3 +164,39 @@ fn live_win32_ui_host_renders_mascots_overlays_and_cleans_up() {
     ui.sync_mascots(mgr.mascots(), work);
     drop(ui);
 }
+
+#[test]
+fn themed_menu_and_bubble_render_all_presets_cleanly() {
+    use asuna_core::{ThemeConfig, ThemePreset};
+    use asuna_ui::{render_menu_surface, render_speech_bubble_themed, FontRenderer};
+
+    let root = workspace_root();
+    let messages = AiMessages::load_from_base_dir(&root);
+    let settings = ShimejiSettings::default();
+    let menu = build_context_menu(
+        &messages,
+        &["StandUp", "PlayGame"],
+        &settings,
+        false,
+        false,
+        true,
+        Some(MascotId(1)),
+    );
+    let font = FontRenderer::fallback_only();
+
+    for &preset in ThemePreset::all_presets() {
+        let theme = ThemeConfig::from_preset(preset);
+        let (msurf, layout) = render_menu_surface(&font, &menu.entries, Some(0), &theme);
+        assert!(msurf.width >= 210 && msurf.height > 120);
+        assert!(!layout.rows.is_empty());
+        for px in msurf.premultiplied_bgra.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+
+        let (bsurf, bmet) = render_speech_bubble_themed(&font, "Olá!", false, 40, &theme);
+        assert!(bmet.width > 40 && bmet.height > 20);
+        for px in bsurf.premultiplied_bgra.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+    }
+}

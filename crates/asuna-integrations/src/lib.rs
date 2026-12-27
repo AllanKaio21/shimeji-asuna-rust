@@ -11,6 +11,11 @@ pub mod webhook;
 
 pub use error::IntegrationError;
 pub use lol::{BuildEvaluation, LolEvent, LolEventType, LolGameStateTracker, LolLiveClient};
-pub use ollama::{InitResult, OllamaManager, OllamaStatus};
-pub use weather::{build_forecast_url, parse_open_meteo_json, WeatherService, WeatherSnapshot};
+pub use ollama::{
+    parse_installed_models, pick_best_available_model, InitResult, OllamaManager, OllamaStatus,
+};
+pub use weather::{
+    build_forecast_url, build_geocoding_url, parse_geocoding_json, parse_open_meteo_json,
+    GeoLocation, WeatherService, WeatherSnapshot,
+};
 pub use webhook::{LocalWebhookServer, WebhookEvent};

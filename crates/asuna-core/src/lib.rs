@@ -21,7 +21,7 @@ pub use action::{
     normalize_command, parse_action_and_text, AiAction, ParsedReply, DEFAULT_SYSTEM_PROMPT,
     UNINTERRUPTABLE_BEHAVIORS,
 };
-pub use config::{AiConfig, DEFAULT_CONFIG_PATH};
+pub use config::{render_system_prompt, AiConfig, DEFAULT_CONFIG_PATH};
 pub use error::CoreError;
 pub use geometry::{Point, Rect};
 pub use i18n::AiMessages;

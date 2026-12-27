@@ -59,9 +59,13 @@ fn main() -> ExitCode {
         let base_dir = arg_value(&args, "--base-dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let behavior_names = MascotConfig::load_from_dir(&base_dir.join("img/Asuna/conf"))
-            .map(|c| c.behaviors.into_iter().map(|b| b.name).collect())
-            .unwrap_or_default();
+        let settings = asuna_core::ShimejiSettings::load_from_path(
+            &base_dir.join(asuna_core::DEFAULT_SETTINGS_PATH),
+        );
+        let behavior_names =
+            MascotConfig::load_from_dir(&settings.active_mascot_dir(&base_dir).join("conf"))
+                .map(|c| c.behaviors.into_iter().map(|b| b.name).collect())
+                .unwrap_or_default();
         return match asuna_ui::run_studio(mode, base_dir, control_port, behavior_names) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -202,7 +206,10 @@ fn run_check_config() -> ExitCode {
     let pointer = WindowsPointerProvider::new().get_pointer_location();
     println!("Pointer pos   : {:?}", pointer);
 
-    let mascot_conf_dir = base_dir.join("img/Asuna/conf");
+    let settings = asuna_core::ShimejiSettings::load_from_path(
+        &base_dir.join(asuna_core::DEFAULT_SETTINGS_PATH),
+    );
+    let mascot_conf_dir = settings.active_mascot_dir(base_dir).join("conf");
     match MascotConfig::load_from_dir(&mascot_conf_dir) {
         Ok(mcfg) => {
             let cage_cells = load_sprite_sheet_grid(Path::new(&config.cage_sprites_sheet), 4, 3);

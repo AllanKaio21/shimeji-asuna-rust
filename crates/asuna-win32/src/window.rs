@@ -87,8 +87,9 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos,
-        SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
 
     fn rect_from_win32(r: RECT) -> Rect {
@@ -172,6 +173,37 @@ mod imp {
         /// Returns the primary monitor's usable work area (excluding taskbar).
         pub fn get_primary_work_area(&self) -> Option<Rect> {
             fallback_work_area()
+        }
+
+        /// Returns the combined virtual desktop area across all monitors when `multiscreen` is enabled.
+        pub fn get_virtual_work_area(&self) -> Option<Rect> {
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            let pw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let ph = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            if vw <= 0 || vh <= 0 {
+                return fallback_work_area();
+            }
+            if vw <= pw && vh <= ph {
+                return fallback_work_area();
+            }
+            let taskbar_h = fallback_work_area()
+                .map(|p| (ph - p.height).clamp(0, 120))
+                .unwrap_or(40);
+            Some(Rect::new(vx, vy, vw, (vh - taskbar_h).max(200)))
+        }
+
+        /// Returns either virtual multi-monitor bounds or primary monitor work area.
+        pub fn get_work_area(&self, multiscreen: bool) -> Rect {
+            let opt = if multiscreen {
+                self.get_virtual_work_area()
+            } else {
+                self.get_primary_work_area()
+            };
+            opt.filter(|r| !r.is_empty())
+                .unwrap_or_else(|| Rect::new(0, 0, 1920, 1040))
         }
     }
 
@@ -271,6 +303,14 @@ impl WindowsNativeWindowApi {
     pub fn get_primary_work_area(&self) -> Option<Rect> {
         None
     }
+
+    pub fn get_virtual_work_area(&self) -> Option<Rect> {
+        None
+    }
+
+    pub fn get_work_area(&self, _multiscreen: bool) -> Rect {
+        Rect::new(0, 0, 1920, 1040)
+    }
 }
 
 #[cfg(not(windows))]
@@ -293,5 +333,17 @@ impl NativeWindowApi for WindowsNativeWindowApi {
 
     fn get_current_process_id(&self) -> u32 {
         std::process::id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_area_queries_return_non_empty_rect() {
+        let api = WindowsNativeWindowApi::new();
+        assert!(!api.get_work_area(false).is_empty());
+        assert!(!api.get_work_area(true).is_empty());
     }
 }

@@ -9,6 +9,7 @@ pub mod cursor;
 pub mod drag_proximity;
 pub mod error;
 pub mod media;
+pub mod startup;
 pub mod trash;
 pub mod window;
 pub mod window_nudge;
@@ -30,6 +31,7 @@ pub use media::{
     parse_worker_line, MediaInfo, MediaSessionProvider, MediaSessionTracker, PlaybackStatus,
     WindowsSmtcMediaProvider,
 };
+pub use startup::{is_run_on_startup_enabled, set_run_on_startup};
 pub use trash::{
     trash_files_safely, FileTrashService, SafeBatchTrashOutcome, TrashResult,
     WindowsFileTrashService,

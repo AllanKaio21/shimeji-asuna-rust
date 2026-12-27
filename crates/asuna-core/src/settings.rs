@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -354,6 +354,78 @@ impl ShimejiSettings {
         }
         sets
     }
+
+    /// Returns the display name for the active mascot (user override, active image set, or `"Shimeji"`).
+    pub fn active_mascot_name(&self) -> &str {
+        let ov = self.shimeji_name_override.trim();
+        if !ov.is_empty() {
+            return ov;
+        }
+        if let Some(first) = self
+            .active_shimeji
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return first;
+        }
+        "Shimeji"
+    }
+
+    /// Resolves the directory containing the active mascot's `conf/actions.xml` and sprites.
+    pub fn active_mascot_dir(&self, base_dir: &Path) -> PathBuf {
+        if let Some(first) = self.active_shimeji.first().map(|s| s.trim()) {
+            if !first.is_empty() {
+                let candidate = base_dir.join("img").join(first);
+                if candidate.join("conf/actions.xml").is_file() {
+                    return candidate;
+                }
+            }
+        }
+        let sets = Self::discover_image_sets(base_dir);
+        if let Some(first) = sets.first() {
+            let candidate = base_dir.join("img").join(first);
+            if candidate.join("conf/actions.xml").is_file() {
+                return candidate;
+            }
+        }
+        base_dir.join("img/Asuna")
+    }
+
+    /// Resolves the preferred tray/window icon for the active mascot.
+    pub fn resolve_icon_path(&self, base_dir: &Path) -> PathBuf {
+        let mascot_ico = self.active_mascot_dir(base_dir).join("icon.ico");
+        if mascot_ico.is_file() {
+            return mascot_ico;
+        }
+        let root_ico = base_dir.join("asuna.ico");
+        if root_ico.is_file() {
+            return root_ico;
+        }
+        base_dir.join("img/icon.ico")
+    }
+
+    /// Creates default config files on first run without overwriting any existing user files.
+    pub fn ensure_default_files(base_dir: &Path) {
+        let settings_path = base_dir.join(DEFAULT_SETTINGS_PATH);
+        if !settings_path.is_file() {
+            let _ = Self::default().save_to_path(&settings_path);
+        }
+        let theme_path = base_dir.join(crate::theme::DEFAULT_THEME_PATH);
+        if !theme_path.is_file() {
+            let _ = crate::theme::ThemeConfig::default().save_to_path(&theme_path);
+        }
+        let ai_path = base_dir.join(crate::config::DEFAULT_CONFIG_PATH);
+        if !ai_path.is_file() {
+            let _ = crate::config::AiConfig::default().save_to_path(&ai_path);
+        }
+        let mood_path = base_dir.join("conf/mood_schedule.json");
+        if !mood_path.is_file() {
+            let msgs = crate::i18n::AiMessages::load_from_base_dir(base_dir);
+            let blocks = crate::mood::MoodSchedule::default_blocks(&msgs);
+            let _ = crate::mood::MoodSchedule::save_blocks_to_path(&blocks, &mood_path);
+        }
+    }
 }
 
 fn get_non_empty(p: &HashMap<String, String>, key: &str, fallback: &str) -> String {
@@ -457,5 +529,30 @@ mod tests {
         };
         assert!(open.is_window_interactive("xyz"));
         assert!(!open.is_window_interactive("bongocat"));
+    }
+
+    #[test]
+    fn resolves_active_mascot_name_dir_and_creates_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        ShimejiSettings::ensure_default_files(dir.path());
+        assert!(dir.path().join(DEFAULT_SETTINGS_PATH).is_file());
+        assert!(dir.path().join("conf/theme.properties").is_file());
+        assert!(dir.path().join("conf/ai_config.properties").is_file());
+        assert!(dir.path().join("conf/mood_schedule.json").is_file());
+
+        let miku_conf = dir.path().join("img/Miku/conf");
+        fs::create_dir_all(&miku_conf).expect("mkdir");
+        fs::write(miku_conf.join("actions.xml"), "<Mascot/>").expect("write");
+        let custom_ico = dir.path().join("img/Miku/icon.ico");
+        fs::write(&custom_ico, [0u8; 4]).expect("ico");
+
+        let s = ShimejiSettings {
+            shimeji_name_override: "Hatsune Miku".into(),
+            active_shimeji: vec!["Miku".into()],
+            ..ShimejiSettings::default()
+        };
+        assert_eq!(s.active_mascot_name(), "Hatsune Miku");
+        assert_eq!(s.active_mascot_dir(dir.path()), dir.path().join("img/Miku"));
+        assert_eq!(s.resolve_icon_path(dir.path()), custom_ico);
     }
 }

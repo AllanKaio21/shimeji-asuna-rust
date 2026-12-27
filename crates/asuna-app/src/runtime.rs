@@ -40,6 +40,7 @@ const FRAME_DURATION: Duration = Duration::from_millis(40); // 25 FPS matching S
 
 struct HostState {
     base_dir: std::path::PathBuf,
+    img_root: std::path::PathBuf,
     settings: ShimejiSettings,
     theme: ThemeConfig,
     config: Arc<AiConfig>,
@@ -50,7 +51,14 @@ struct HostState {
 }
 
 impl HostState {
-    fn reload_all(&mut self, mgr: &mut MascotManager, ui: &mut DesktopUiHost) {
+    fn reload_all(
+        &mut self,
+        mgr: &mut MascotManager,
+        ui: &mut DesktopUiHost,
+        bridge: &crate::bridge::BridgeHandle,
+        win_api: &WindowsNativeWindowApi,
+        work_area: &mut Rect,
+    ) {
         self.settings = ShimejiSettings::load_from_path(&self.base_dir.join(DEFAULT_SETTINGS_PATH));
         self.theme = ThemeConfig::load_from_path(
             &self.base_dir.join(DEFAULT_THEME_PATH),
@@ -63,6 +71,25 @@ impl HostState {
             &self.base_dir,
             &self.settings.language,
         ));
+
+        *work_area = win_api.get_work_area(self.settings.multiscreen);
+        let new_img_root = self.settings.active_mascot_dir(&self.base_dir);
+        if new_img_root != self.img_root {
+            if let Ok(new_cfg) = MascotConfig::load_from_dir(&new_img_root.join("conf")) {
+                let mut rebuilt = MascotManager::new(
+                    Arc::new(new_cfg),
+                    new_img_root.clone(),
+                    EnvironmentState::with_work_area(*work_area),
+                );
+                let spawn_pt = Point::new(work_area.x + work_area.width / 2, work_area.y + 120);
+                let _ = rebuilt.spawn_mascot(spawn_pt, "Fall", false);
+                *mgr = rebuilt;
+                self.img_root = new_img_root;
+            }
+        } else {
+            mgr.env_mut().work_area = *work_area;
+        }
+
         mgr.set_policy(BehaviorPolicy::from_settings(&self.settings));
         if mgr
             .sprites_mut()
@@ -72,6 +99,11 @@ impl HostState {
         }
         ui.set_theme(self.theme.clone());
         ui.set_opacity_percent(self.settings.opacity);
+        bridge.reload_config(
+            Arc::clone(&self.config),
+            Arc::clone(&self.messages),
+            self.settings.active_mascot_name().to_string(),
+        );
     }
 
     fn save_settings(&self) {
@@ -88,9 +120,10 @@ impl HostState {
     }
 }
 
-/// Runs the native Windows desktop Shimeji-Asuna application.
+/// Runs the native Windows desktop Shimeji application.
 pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     asuna_win32::enable_dpi_awareness();
+    ShimejiSettings::ensure_default_files(base_dir);
 
     let settings = ShimejiSettings::load_from_path(&base_dir.join(DEFAULT_SETTINGS_PATH));
     let theme =
@@ -99,8 +132,8 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
         &base_dir.join("conf/ai_config.properties"),
     ));
     let messages = Arc::new(AiMessages::load_for_language(base_dir, &settings.language));
-    let mascot_conf_dir = base_dir.join("img/Asuna/conf");
-    let img_root = base_dir.join("img/Asuna");
+    let img_root = settings.active_mascot_dir(base_dir);
+    let mascot_conf_dir = img_root.join("conf");
 
     let mascot_cfg = match MascotConfig::load_from_dir(&mascot_conf_dir) {
         Ok(c) => Arc::new(c),
@@ -116,12 +149,12 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     let win_api = WindowsNativeWindowApi::new();
     let pointer_api = WindowsPointerProvider::new();
     let nudge_svc = WindowNudgeService::new(WindowsNativeWindowApi::new());
-    let work_area = detect_work_area(&win_api);
+    let mut work_area = win_api.get_work_area(settings.multiscreen);
     let my_pid = win_api.get_current_process_id();
 
     let mut mgr = MascotManager::new(
         Arc::clone(&mascot_cfg),
-        img_root,
+        img_root.clone(),
         EnvironmentState::with_work_area(work_area),
     );
     mgr.set_policy(BehaviorPolicy::from_settings(&settings));
@@ -131,18 +164,20 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     let start_pos = Point::new(work_area.x + work_area.width / 2, work_area.y + 120);
     let _ = mgr.spawn_mascot(start_pos, "Fall", false);
 
-    let icon_path = base_dir.join("asuna.ico");
-    let mut ui = match DesktopUiHost::new(&icon_path, config.bubble_duration_ms()) {
-        Ok(mut h) => {
-            h.set_theme(theme.clone());
-            h.set_opacity_percent(settings.opacity);
-            h
-        }
-        Err(err) => {
-            eprintln!("ERRO: falha ao inicializar janela Win32: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let icon_path = settings.resolve_icon_path(base_dir);
+    let tray_title = format!("{} (Rust)", settings.active_mascot_name());
+    let mut ui =
+        match DesktopUiHost::new_with_title(&icon_path, &tray_title, config.bubble_duration_ms()) {
+            Ok(mut h) => {
+                h.set_theme(theme.clone());
+                h.set_opacity_percent(settings.opacity);
+                h
+            }
+            Err(err) => {
+                eprintln!("ERRO: falha ao inicializar janela Win32: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let sticky_store = StickyNoteStore::new(base_dir.join(&config.sticky_note_file));
     if let Some(saved) = sticky_store.load() {
@@ -189,6 +224,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
 
     let mut host = HostState {
         base_dir: base_dir.to_path_buf(),
+        img_root,
         settings,
         theme,
         config,
@@ -197,6 +233,11 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
         studio: StudioLauncher::default(),
         control_port,
     };
+    bridge.reload_config(
+        Arc::clone(&host.config),
+        Arc::clone(&host.messages),
+        host.settings.active_mascot_name().to_string(),
+    );
 
     let mut cursor_ctrl =
         CursorInteractionController::from_config(&host.config, WindowsPointerProvider::new());
@@ -269,7 +310,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
             while let Ok(scmd) = rx.try_recv() {
                 match scmd {
                     StudioCommand::ReloadAll => {
-                        host.reload_all(&mut mgr, &mut ui);
+                        host.reload_all(&mut mgr, &mut ui, &bridge, &win_api, &mut work_area);
                     }
                     StudioCommand::SpawnAnother => {
                         handle_ui_command(
@@ -1266,21 +1307,13 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
         passed += 1;
     }
 
+    let _ = win_api.get_work_area(true);
     println!("=== Resultado: {passed}/9 verificações PASS ===");
     if passed == 9 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
-}
-
-fn detect_work_area(win_api: &WindowsNativeWindowApi) -> Rect {
-    if let Some(work) = win_api.get_primary_work_area() {
-        if !work.is_empty() {
-            return work;
-        }
-    }
-    Rect::new(0, 0, 1920, 1040)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1416,16 +1449,43 @@ fn handle_ui_command(
             bridge.reconnect_ollama();
         }
         UiCommand::PromptStickyNote | UiCommand::MiddleClickMascot(_) => {
+            let mascot_name = host.settings.active_mascot_name();
             let title = host
                 .messages
-                .get("AiStickyPromptTitle", "Asuna Sticky Note");
+                .get("AiStickyPromptTitle", &format!("{mascot_name} Sticky Note"));
             let prompt = host.messages.get(
                 "AiStickyPromptMessage",
-                "Enter a quick reminder for Asuna to hold:",
+                &format!("Enter a quick reminder for {mascot_name} to hold:"),
             );
             let initial = ui.active_sticky_text().unwrap_or("");
             if let Some(text) = prompt_sticky_note(&title, &prompt, initial) {
-                activate_sticky_note(&text, true, sticky_store, mgr, ui, &host.config, work_area);
+                if asuna_core::normalize_note_text(&text).is_empty() {
+                    if ui.has_sticky_note() {
+                        handle_ui_command(
+                            UiCommand::StickyNoteDismissClicked,
+                            running,
+                            mgr,
+                            ui,
+                            bridge,
+                            host,
+                            win_api,
+                            sticky_store,
+                            work_area,
+                            now_ms,
+                            throw_vel,
+                        );
+                    }
+                } else {
+                    activate_sticky_note(
+                        &text,
+                        true,
+                        sticky_store,
+                        mgr,
+                        ui,
+                        &host.config,
+                        work_area,
+                    );
+                }
             }
         }
         UiCommand::DismissStickyNote | UiCommand::StickyNoteDismissClicked => {
@@ -1444,11 +1504,13 @@ fn handle_ui_command(
             if let Some(id) = mgr.primary_mascot().map(|m| m.id) {
                 if !mgr.release_cage(id) {
                     let anchor = mgr.mascot(id).map(|m| m.anchor).unwrap_or_default();
-                    let frames = mgr.sprites_mut().get_sheet(
-                        Path::new(&host.config.cage_sprites_sheet),
-                        4,
-                        3,
+                    let cage_path = host.config.resolve_sheet_path(
+                        &host.base_dir,
+                        &host.img_root,
+                        &host.config.cage_sprites_sheet,
+                        "cage_sheet.png",
                     );
+                    let frames = mgr.sprites_mut().get_sheet(&cage_path, 4, 3);
                     mgr.set_custom_behavior(
                         id,
                         CustomBehavior::Caged(CagedState::new(frames, anchor, None)),

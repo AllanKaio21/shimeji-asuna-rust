@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asuna_core::{
-    parse_action_and_text, AiAction, AiConfig, AiMessages, MoodSchedule, TrashSafetyGuard,
-    WeatherCondition, DEFAULT_SYSTEM_PROMPT,
+    parse_action_and_text, render_system_prompt, AiAction, AiConfig, AiMessages, MoodSchedule,
+    TrashSafetyGuard, WeatherCondition, DEFAULT_SYSTEM_PROMPT,
 };
 use asuna_integrations::{
     InitResult, LocalWebhookServer, LolGameStateTracker, LolLiveClient, OllamaManager,
@@ -60,13 +60,40 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Appends the active time-of-day mood tone hint to the configured system prompt.
-pub fn effective_system_prompt(mood_tone_hint: Option<&str>, messages: &AiMessages) -> String {
-    let base = messages.get("AiSystemPrompt", DEFAULT_SYSTEM_PROMPT);
+/// Builds the full system prompt honoring custom `ai.system_prompt`, `{name}`, and mood tone.
+pub fn effective_system_prompt_for(
+    mood_tone_hint: Option<&str>,
+    messages: &AiMessages,
+    custom_prompt: &str,
+    mascot_name: &str,
+) -> String {
+    let raw_base = if !custom_prompt.trim().is_empty() {
+        custom_prompt.trim().to_string()
+    } else {
+        messages.get("AiSystemPrompt", DEFAULT_SYSTEM_PROMPT)
+    };
+    let base = render_system_prompt(&raw_base, mascot_name);
     match mood_tone_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(tone) => format!("{base}\nCurrent time-of-day mood tone: {tone}."),
         None => base,
     }
+}
+
+/// Checks whether a LoL build reply mentions at least one localized build keyword.
+pub fn contains_build_keyword(text: &str, messages: &AiMessages) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_lowercase();
+    let csv = messages.get(
+        "AiLolBuildKeywords",
+        "anti-heal,boots,gold,resist,armor,penetr,farm,vision",
+    );
+    csv.split(',')
+        .map(|kw| kw.trim().to_lowercase())
+        .filter(|kw| !kw.is_empty())
+        .any(|kw| low.contains(&kw))
 }
 
 /// Builds a friendly localized fallback bubble when Ollama initialization fails.
@@ -82,12 +109,12 @@ pub fn build_ollama_fallback_message(
             &[model],
         ),
         OllamaStatus::OllamaNotInstalled => messages.get(
-            "AiFallbackOllamaMissing",
-            "Ollama is not installed. Staying in classic mode for now!",
+            "AiFallbackNotInstalled",
+            "Could not find Ollama installed here. Staying in classic mode for now!",
         ),
         OllamaStatus::Disabled => messages.get(
             "AiFallbackDisabled",
-            "AI is disabled in config. Running in classic mode!",
+            "AI mode is disabled in settings. Staying in classic mode!",
         ),
         _ => messages.get(
             "AiFallbackGeneric",
@@ -275,6 +302,10 @@ pub struct BridgeHandle {
     config: Arc<AiConfig>,
     messages: Arc<AiMessages>,
     ollama: Arc<OllamaManager>,
+    live_config: Arc<Mutex<Arc<AiConfig>>>,
+    live_messages: Arc<Mutex<Arc<AiMessages>>>,
+    live_ollama: Arc<Mutex<Arc<OllamaManager>>>,
+    live_mascot_name: Arc<Mutex<String>>,
     mood: Arc<Mutex<MoodSchedule>>,
     trash_guard: Arc<TrashSafetyGuard>,
     tx: mpsc::UnboundedSender<BridgeEffect>,
@@ -289,6 +320,72 @@ pub struct BridgeHandle {
 }
 
 impl BridgeHandle {
+    fn cur_config(&self) -> Arc<AiConfig> {
+        self.live_config
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::clone(&self.config))
+    }
+
+    fn cur_messages(&self) -> Arc<AiMessages> {
+        self.live_messages
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::clone(&self.messages))
+    }
+
+    fn cur_ollama(&self) -> Arc<OllamaManager> {
+        self.live_ollama
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::clone(&self.ollama))
+    }
+
+    fn cur_mascot_name(&self) -> String {
+        self.live_mascot_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Asuna".into())
+    }
+
+    /// Hot-reloads AI config, localized messages, mascot persona name, and Ollama manager.
+    pub fn reload_config(
+        &self,
+        new_config: Arc<AiConfig>,
+        new_messages: Arc<AiMessages>,
+        mascot_name: String,
+    ) {
+        let old_cfg = self.cur_config();
+        let ollama_changed = old_cfg.enabled != new_config.enabled
+            || old_cfg.ollama_url != new_config.ollama_url
+            || old_cfg.model != new_config.model
+            || old_cfg.num_ctx != new_config.num_ctx
+            || old_cfg.num_predict != new_config.num_predict
+            || old_cfg.num_thread != new_config.num_thread
+            || old_cfg.keep_alive != new_config.keep_alive;
+
+        if let Ok(mut g) = self.live_config.lock() {
+            *g = Arc::clone(&new_config);
+        }
+        if let Ok(mut g) = self.live_messages.lock() {
+            *g = Arc::clone(&new_messages);
+        }
+        if let Ok(mut g) = self.live_mascot_name.lock() {
+            *g = mascot_name;
+        }
+        if let Ok(mut mood) = self.mood.lock() {
+            mood.reload_from_disk(&new_messages);
+        }
+        if ollama_changed {
+            let next_ollama = Arc::new(OllamaManager::new((*new_config).clone()));
+            if let Ok(mut g) = self.live_ollama.lock() {
+                let prev = std::mem::replace(&mut *g, next_ollama);
+                prev.shutdown();
+            }
+            self.reconnect_ollama();
+        }
+    }
+
     /// Returns a snapshot of current AI & integration telemetry.
     pub fn status_snapshot(&self) -> BridgeStatusSnapshot {
         let mut snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
@@ -313,8 +410,9 @@ impl BridgeHandle {
 
     /// Re-checks Ollama connectivity and reloads the mood schedule from disk.
     pub fn reconnect_ollama(&self) {
+        let msgs = self.cur_messages();
         if let Ok(mut mood) = self.mood.lock() {
-            mood.reload_from_disk(&self.messages);
+            mood.reload_from_disk(&msgs);
         }
         let this = self.clone();
         self.rt.spawn(async move {
@@ -326,10 +424,12 @@ impl BridgeHandle {
     pub fn evaluate_lol_now(&self) {
         let this = self.clone();
         self.rt.spawn(async move {
-            let client = LolLiveClient::from_config(&this.config);
+            let cfg = this.cur_config();
+            let msgs = this.cur_messages();
+            let client = LolLiveClient::from_config(&cfg);
             let Some(json) = client.fetch_all_game_data_json().await else {
                 let _ = this.tx.send(BridgeEffect::ShowBubble {
-                    text: this.messages.get(
+                    text: msgs.get(
                         "AiLolNotInMatch",
                         "You are not in a LoL match right now! Jump into one and I will review your build~",
                     ),
@@ -337,10 +437,9 @@ impl BridgeHandle {
                 });
                 return;
             };
-            let Some(eval) = LolGameStateTracker::evaluate_match_and_build(&json, &this.messages)
-            else {
+            let Some(eval) = LolGameStateTracker::evaluate_match_and_build(&json, &msgs) else {
                 let _ = this.tx.send(BridgeEffect::ShowBubble {
-                    text: this.messages.get(
+                    text: msgs.get(
                         "AiLolReadError",
                         "Could not read match data right now. Try again in a few seconds!",
                     ),
@@ -348,22 +447,59 @@ impl BridgeHandle {
                 });
                 return;
             };
-            if this.ai_ready.load(Ordering::SeqCst) {
-                this.query_ai_and_emit(
-                    eval.prompt_line,
-                    true,
-                    0,
-                    Some(AiAction::Sit),
-                    Some(eval.offline_summary),
-                    Some(8000),
-                )
-                .await;
-            } else {
+            let short_fallback = msgs.format(
+                "AiLolBuildShortFallback",
+                "{0} ({1}/{2}/{3}, {4}g): {5}!",
+                &[
+                    &eval.champion_name,
+                    &eval.kills.to_string(),
+                    &eval.deaths.to_string(),
+                    &eval.assists.to_string(),
+                    &eval.current_gold.to_string(),
+                    &eval.recommendation,
+                ],
+            );
+            if !this.ai_ready.load(Ordering::SeqCst) {
                 let _ = this.tx.send(BridgeEffect::ApplyAiReply {
                     action: AiAction::Sit,
                     text: Some(eval.offline_summary),
-                    duration_ms: Some(8000),
+                    duration_ms: Some(9000),
                 });
+                return;
+            }
+            let ollama = this.cur_ollama();
+            let tone = this
+                .mood
+                .lock()
+                .ok()
+                .map(|m| m.current_tone_hint().to_string());
+            let sys = effective_system_prompt_for(
+                tone.as_deref(),
+                &msgs,
+                &cfg.system_prompt,
+                &this.cur_mascot_name(),
+            );
+            match ollama.ask(&sys, &eval.prompt_line).await {
+                Ok(raw) => {
+                    let parsed = parse_action_and_text(Some(&raw), &msgs);
+                    let final_text = if contains_build_keyword(&parsed.text, &msgs) {
+                        parsed.text
+                    } else {
+                        short_fallback
+                    };
+                    let _ = this.tx.send(BridgeEffect::ApplyAiReply {
+                        action: parsed.action,
+                        text: Some(final_text),
+                        duration_ms: Some(9000),
+                    });
+                }
+                Err(_) => {
+                    let _ = this.tx.send(BridgeEffect::ApplyAiReply {
+                        action: AiAction::Sit,
+                        text: Some(eval.offline_summary),
+                        duration_ms: Some(9000),
+                    });
+                }
             }
         });
     }
@@ -449,30 +585,34 @@ impl BridgeHandle {
     /// Signals background loops to stop and shuts down any Shimeji-owned Ollama server.
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.ollama.shutdown();
+        self.cur_ollama().shutdown();
     }
 
     async fn init_ollama_once(&self) {
-        let init = self.ollama.initialize().await;
+        let ollama = self.cur_ollama();
+        let cfg = self.cur_config();
+        let msgs = self.cur_messages();
+        let init = ollama.initialize().await;
+        let active_model = ollama.active_model();
         if let Ok(mut st) = self.status.lock() {
             st.ollama_status = format!("{:?}", init.status);
             st.ollama_detail = init.detail.clone();
         }
         if init.is_ok() {
             self.ai_ready.store(true, Ordering::SeqCst);
-            self.record_log(format!("Ollama conectado: {}", self.config.model));
+            self.record_log(format!("Ollama conectado: {active_model}"));
             let _ = self.tx.send(BridgeEffect::ShowBubble {
-                text: self.messages.format(
-                    "AiOllamaReady",
-                    "AI brain ready with {0}!",
-                    &[&self.config.model],
+                text: msgs.format(
+                    "AiGreetingOnline",
+                    "AI brain online ({0})! Keeping an eye on you~",
+                    &[&active_model],
                 ),
                 duration_ms: Some(5000),
             });
         } else {
             self.ai_ready.store(false, Ordering::SeqCst);
             self.record_log(format!("Ollama indisponível: {:?}", init.status));
-            let fallback = build_ollama_fallback_message(&init, &self.config.model, &self.messages);
+            let fallback = build_ollama_fallback_message(&init, &cfg.model, &msgs);
             let _ = self.tx.send(BridgeEffect::ShowBubble {
                 text: fallback,
                 duration_ms: Some(6500),
@@ -520,18 +660,25 @@ impl BridgeHandle {
         }
         self.last_ai_call_ms.store(now, Ordering::SeqCst);
 
+        let cfg = self.cur_config();
+        let msgs = self.cur_messages();
         let tone = self
             .mood
             .lock()
             .ok()
             .map(|m| m.current_tone_hint().to_string());
-        let sys_prompt = effective_system_prompt(tone.as_deref(), &self.messages);
-        let result = self.ollama.ask(&sys_prompt, &prompt).await;
+        let sys_prompt = effective_system_prompt_for(
+            tone.as_deref(),
+            &msgs,
+            &cfg.system_prompt,
+            &self.cur_mascot_name(),
+        );
+        let result = self.cur_ollama().ask(&sys_prompt, &prompt).await;
         self.request_in_flight.store(false, Ordering::SeqCst);
 
         match result {
             Ok(raw) => {
-                let parsed = parse_action_and_text(Some(&raw), &self.messages);
+                let parsed = parse_action_and_text(Some(&raw), &msgs);
                 let act = if parsed.valid_format {
                     parsed.action
                 } else {
@@ -585,7 +732,11 @@ pub fn start_background_services(
     let handle = BridgeHandle {
         config: Arc::clone(&config),
         messages: Arc::clone(&messages),
-        ollama,
+        ollama: Arc::clone(&ollama),
+        live_config: Arc::new(Mutex::new(Arc::clone(&config))),
+        live_messages: Arc::new(Mutex::new(Arc::clone(&messages))),
+        live_ollama: Arc::new(Mutex::new(ollama)),
+        live_mascot_name: Arc::new(Mutex::new("Asuna".into())),
         mood,
         trash_guard,
         tx,
@@ -817,6 +968,9 @@ pub fn start_background_services(
                     } else {
                         info.title
                     };
+                    if let Ok(mut st) = h_media.status.lock() {
+                        st.last_media = format!("{artist} - {title}");
+                    }
                     let prompt = format!(
                         "Event: Music playing | Artist: {artist} | Track: {title} | Format: ACTION|PHRASE"
                     );
@@ -909,16 +1063,36 @@ pub fn start_background_services(
                 };
                 if let Some(tr) = transition {
                     if !h_mood.in_lol_game.load(Ordering::SeqCst) {
-                        let fallback = tr
-                            .current
-                            .fallback_messages
-                            .first()
-                            .cloned()
-                            .unwrap_or_default();
+                        let fallback = if tr.current.fallback_messages.is_empty() {
+                            String::new()
+                        } else {
+                            let idx = rand::thread_rng().gen_range(0..tr.current.fallback_messages.len());
+                            tr.current.fallback_messages[idx].clone()
+                        };
                         let _ = h_mood.tx.send(BridgeEffect::TriggerMood {
                             animation: tr.current.default_animation.clone(),
-                            text: fallback,
+                            text: if h_mood.ai_ready.load(Ordering::SeqCst) {
+                                String::new()
+                            } else {
+                                fallback.clone()
+                            },
                         });
+                        if h_mood.ai_ready.load(Ordering::SeqCst) {
+                            let prompt = format!(
+                                "Event: Time mood transition | Mood: {} | Tone: {} | Format: ACTION|PHRASE",
+                                tr.current.name, tr.current.ollama_tone_hint
+                            );
+                            h_mood
+                                .query_ai_and_emit(
+                                    prompt,
+                                    false,
+                                    0,
+                                    None,
+                                    Some(fallback),
+                                    Some(7500),
+                                )
+                                .await;
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -936,6 +1110,10 @@ pub fn start_background_services(
             );
             while !h_weather.shutdown_flag.load(Ordering::SeqCst) {
                 if let Some(snap) = svc.poll_once().await {
+                    if let Ok(mut st) = h_weather.status.lock() {
+                        st.last_weather =
+                            format!("{:?} ({}°C)", snap.condition, snap.rounded_temp_c());
+                    }
                     if !h_weather.in_lol_game.load(Ordering::SeqCst) {
                         let fallback = build_weather_fallback_message(&snap, &h_weather.messages);
                         let prompt = build_weather_prompt(&snap);
@@ -1010,5 +1188,32 @@ mod tests {
         };
         assert!(build_ollama_fallback_message(&init, "qwen2.5:0.5b", &msgs)
             .contains("ollama pull qwen2.5:0.5b"));
+
+        let missing = InitResult {
+            status: OllamaStatus::OllamaNotInstalled,
+            detail: "missing".into(),
+            started_server: false,
+        };
+        assert!(!build_ollama_fallback_message(&missing, "qwen2.5:0.5b", &msgs).is_empty());
+
+        let renamed =
+            effective_system_prompt_for(Some("cheerful"), &msgs, "You are {name}!", "Miku");
+        assert!(renamed.contains("You are Miku!"));
+        assert!(renamed.contains("cheerful"));
+
+        assert!(contains_build_keyword("Buy boots and anti-heal!", &msgs));
+        assert!(!contains_build_keyword("Hello how are you?", &msgs));
+
+        let pt_msgs = AiMessages::load_for_language(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .as_path(),
+            "pt-BR",
+        );
+        assert!(contains_build_keyword(
+            "Compre botas e corta-cura!",
+            &pt_msgs
+        ));
     }
 }

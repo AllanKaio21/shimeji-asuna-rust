@@ -25,6 +25,87 @@ impl WeatherSnapshot {
     }
 }
 
+/// City search result returned by Open-Meteo's free geocoding API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoLocation {
+    pub name: String,
+    pub admin1: String,
+    pub country: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+impl GeoLocation {
+    /// Human-readable label suitable for combo boxes / search results.
+    pub fn display_label(&self) -> String {
+        let mut parts = vec![self.name.clone()];
+        if !self.admin1.trim().is_empty() {
+            parts.push(self.admin1.clone());
+        }
+        if !self.country.trim().is_empty() {
+            parts.push(self.country.clone());
+        }
+        parts.join(", ")
+    }
+}
+
+/// Builds the Open-Meteo geocoding search URL (no API key required).
+pub fn build_geocoding_url(query: &str) -> String {
+    let mut encoded = String::new();
+    for b in query.trim().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(b as char);
+            }
+            b' ' => encoded.push('+'),
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=5&language=pt&format=json"
+    )
+}
+
+/// Parses an Open-Meteo geocoding JSON response into [`GeoLocation`] results.
+pub fn parse_geocoding_json(json_str: &str) -> Vec<GeoLocation> {
+    let Ok(root) = serde_json::from_str::<Value>(json_str) else {
+        return Vec::new();
+    };
+    let Some(results) = root.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.trim().to_string();
+            let latitude = item.get("latitude")?.as_f64()?;
+            let longitude = item.get("longitude")?.as_f64()?;
+            if name.is_empty() || !latitude.is_finite() || !longitude.is_finite() {
+                return None;
+            }
+            let admin1 = item
+                .get("admin1")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let country = item
+                .get("country")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(GeoLocation {
+                name,
+                admin1,
+                country,
+                latitude,
+                longitude,
+            })
+        })
+        .collect()
+}
+
 /// Builds the Open-Meteo `/v1/forecast` URL for the given coordinates.
 pub fn build_forecast_url(lat: f64, lon: f64) -> String {
     format!(
@@ -197,5 +278,18 @@ mod tests {
 
         // Malformed JSON is ignored silently
         assert!(svc.poll_with_json(Some("{bad"), day2).is_none());
+    }
+
+    #[test]
+    fn geocoding_url_and_parser_work() {
+        let url = build_geocoding_url("São Paulo");
+        assert!(url.contains("geocoding-api.open-meteo.com/v1/search?name="));
+        assert!(url.contains("Paulo"));
+
+        let sample = r#"{"results":[{"name":"São Paulo","admin1":"São Paulo","country":"Brasil","latitude":-23.5475,"longitude":-46.63611}]}"#;
+        let locs = parse_geocoding_json(sample);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].display_label(), "São Paulo, São Paulo, Brasil");
+        assert!((locs[0].latitude - (-23.5475)).abs() < 1e-4);
     }
 }

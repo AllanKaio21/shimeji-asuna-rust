@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::i18n::AiMessages;
@@ -96,13 +96,13 @@ pub struct MoodTransition {
     pub current: MoodBlock,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct RawMoodFile {
     #[serde(default)]
     blocks: Vec<RawMoodBlock>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct RawMoodBlock {
     #[serde(default)]
     name: String,
@@ -150,6 +150,31 @@ impl MoodSchedule {
         };
         sched.reload_from_disk(messages);
         sched
+    }
+
+    /// Saves mood schedule blocks to `path` as pretty-printed UTF-8 JSON.
+    pub fn save_blocks_to_path(blocks: &[MoodBlock], path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let raw = RawMoodFile {
+            blocks: blocks
+                .iter()
+                .map(|b| RawMoodBlock {
+                    name: b.name.clone(),
+                    start_hour: b.start_hour as i32,
+                    end_hour: b.end_hour as i32,
+                    default_animation: b.default_animation.clone(),
+                    idle_frequency_multiplier: b.idle_frequency_multiplier,
+                    ollama_tone_hint: b.ollama_tone_hint.clone(),
+                    fallback_messages: b.fallback_messages.clone(),
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string_pretty(&raw).map_err(std::io::Error::other)?;
+        fs::write(path, json)
     }
 
     /// Parses a mood schedule JSON string into [`MoodBlock`]s.
@@ -421,5 +446,21 @@ mod tests {
         fs::write(&file, "{broken json").unwrap();
         sched.reload_from_disk(&msgs);
         assert_eq!(sched.blocks().len(), 4);
+
+        // Save/load round-trip preserves edited blocks
+        let custom = vec![MoodBlock::new(
+            "STUDY_TIME",
+            9,
+            17,
+            "SIT",
+            1.1,
+            "focused",
+            vec!["Bora focar!".into()],
+        )];
+        MoodSchedule::save_blocks_to_path(&custom, &file).unwrap();
+        let reloaded = MoodSchedule::load(file, true, &msgs);
+        assert_eq!(reloaded.blocks().len(), 1);
+        assert_eq!(reloaded.blocks()[0].name, "STUDY_TIME");
+        assert_eq!(reloaded.blocks()[0].fallback_messages, vec!["Bora focar!"]);
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "conf/ai_config.properties";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiConfig {
     pub enabled: bool,
+    pub system_prompt: String,
     pub ollama_url: String,
     pub model: String,
     pub num_ctx: i32,
@@ -51,6 +52,7 @@ pub struct AiConfig {
     pub sticky_note_file: String,
     pub sticky_note_sprites_sheet: String,
     pub weather_enabled: bool,
+    pub weather_city: String,
     pub weather_latitude: f64,
     pub weather_longitude: f64,
     pub weather_poll_interval_minutes: i32,
@@ -107,6 +109,10 @@ impl AiConfig {
 
         Self {
             enabled: parse_bool(p, "ai.enabled", true),
+            system_prompt: p
+                .get("ai.system_prompt")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
             ollama_url,
             model: get_non_empty(p, "ollama.model", "qwen2.5:0.5b"),
             num_ctx: parse_i32(p, "ollama.num_ctx", 512).clamp(128, 4096),
@@ -150,6 +156,10 @@ impl AiConfig {
                 "img/Asuna/sticky_note_sheet.png",
             ),
             weather_enabled: parse_bool(p, "weather.enabled", true),
+            weather_city: p
+                .get("weather.city")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
             weather_latitude: parse_f64(p, "weather.latitude", -16.3281),
             weather_longitude: parse_f64(p, "weather.longitude", -48.9534),
             weather_poll_interval_minutes: parse_i32(p, "weather.poll_interval_minutes", 60)
@@ -175,6 +185,35 @@ impl AiConfig {
         (self.bubble_duration_seconds.max(0) as u64) * 1000
     }
 
+    /// Resolves a sprite sheet/dir path so custom characters can place their own sheets inside
+    /// `mascot_dir` while remaining backward-compatible with explicit `ai_config.properties` paths.
+    pub fn resolve_sheet_path(
+        &self,
+        base_dir: &Path,
+        mascot_dir: &Path,
+        configured: &str,
+        mascot_rel: &str,
+    ) -> PathBuf {
+        let local_candidate = mascot_dir.join(mascot_rel);
+        let default_asuna_rel = format!("img/Asuna/{mascot_rel}");
+        if configured
+            .trim()
+            .replace('\\', "/")
+            .eq_ignore_ascii_case(&default_asuna_rel)
+            && local_candidate.exists()
+        {
+            return local_candidate;
+        }
+        let configured_path = base_dir.join(configured.trim());
+        if configured_path.exists() {
+            configured_path
+        } else if local_candidate.exists() {
+            local_candidate
+        } else {
+            configured_path
+        }
+    }
+
     /// Saves all 41 configuration fields to `path` in UTF-8 `.properties` format.
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -183,8 +222,12 @@ impl AiConfig {
             }
         }
         let mut out = String::new();
-        out.push_str("# Centralized configuration for local AI (Ollama) and integrations in Shimeji-ee Asuna.\n");
+        out.push_str("# Centralized configuration for local AI (Ollama) and integrations.\n");
         out.push_str(&format!("ai.enabled={}\n", self.enabled));
+        if !self.system_prompt.trim().is_empty() {
+            let escaped = self.system_prompt.replace('\r', "").replace('\n', "\\n");
+            out.push_str(&format!("ai.system_prompt={escaped}\n"));
+        }
         out.push_str(&format!("ollama.url={}\n", self.ollama_url.trim()));
         out.push_str(&format!("ollama.model={}\n", self.model.trim()));
         out.push_str(&format!(
@@ -302,6 +345,9 @@ impl AiConfig {
 
         out.push_str("# Real weather reactions via Open-Meteo\n");
         out.push_str(&format!("weather.enabled={}\n", self.weather_enabled));
+        if !self.weather_city.trim().is_empty() {
+            out.push_str(&format!("weather.city={}\n", self.weather_city.trim()));
+        }
         out.push_str(&format!("weather.latitude={}\n", self.weather_latitude));
         out.push_str(&format!("weather.longitude={}\n", self.weather_longitude));
         out.push_str(&format!(
@@ -334,6 +380,23 @@ impl AiConfig {
         ));
         fs::write(path, out)
     }
+}
+
+/// Replaces `{name}` placeholders and default Asuna persona mentions with `mascot_name`.
+pub fn render_system_prompt(template: &str, mascot_name: &str) -> String {
+    let clean_name = mascot_name.trim();
+    if clean_name.is_empty() {
+        return template.to_string();
+    }
+    let mut rendered = template.replace("{name}", clean_name);
+    if !clean_name.eq_ignore_ascii_case("Asuna") {
+        rendered = rendered
+            .replace("You are Asuna", &format!("You are {clean_name}"))
+            .replace("Você é Asuna", &format!("Você é {clean_name}"))
+            .replace("eu sou Asuna", &format!("eu sou {clean_name}"))
+            .replace("me chamo Asuna", &format!("me chamo {clean_name}"));
+    }
+    rendered
 }
 
 fn get_non_empty(p: &HashMap<String, String>, key: &str, fallback: &str) -> String {
@@ -443,7 +506,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("ai_config.properties");
         let cfg = AiConfig {
+            system_prompt: "You are {name}, a friendly chibi.\nReply with ACTION|PHRASE.".into(),
             model: "custom-model:1b".into(),
+            weather_city: "São Paulo".into(),
             weather_latitude: -23.5505,
             weather_longitude: -46.6333,
             webhook_port: 45679,
@@ -453,5 +518,26 @@ mod tests {
         cfg.save_to_path(&path).expect("save");
         let loaded = AiConfig::load_from_path(&path);
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn renders_dynamic_persona_name_and_resolves_character_sheets() {
+        let p = render_system_prompt("You are Asuna, hello {name}!", "Miku");
+        assert_eq!(p, "You are Miku, hello Miku!");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let miku_dir = dir.path().join("img/Miku");
+        fs::create_dir_all(&miku_dir).expect("mkdir");
+        let miku_cage = miku_dir.join("cage_sheet.png");
+        fs::write(&miku_cage, [1u8; 4]).expect("write");
+
+        let cfg = AiConfig::default();
+        let resolved = cfg.resolve_sheet_path(
+            dir.path(),
+            &miku_dir,
+            &cfg.cage_sprites_sheet,
+            "cage_sheet.png",
+        );
+        assert_eq!(resolved, miku_cage);
     }
 }

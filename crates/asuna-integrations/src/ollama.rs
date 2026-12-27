@@ -51,6 +51,7 @@ impl InitResult {
 /// Async Ollama lifecycle and chat query manager.
 pub struct OllamaManager {
     config: AiConfig,
+    active_model: Mutex<String>,
     client: reqwest::Client,
     ready: AtomicBool,
     started_by_shimeji: AtomicBool,
@@ -65,15 +66,29 @@ impl OllamaManager {
             .connect_timeout(Duration::from_millis(2500))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let initial_model = config.model.clone();
 
         Self {
             config,
+            active_model: Mutex::new(initial_model),
             client,
             ready: AtomicBool::new(false),
             started_by_shimeji: AtomicBool::new(false),
             last_error: Mutex::new(String::new()),
             child_process: Mutex::new(None),
         }
+    }
+
+    pub fn config(&self) -> &AiConfig {
+        &self.config
+    }
+
+    /// Returns the currently selected model (requested model or smart fallback).
+    pub fn active_model(&self) -> String {
+        self.active_model
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|_| self.config.model.clone())
     }
 
     /// Returns `true` if initialization succeeded and the model is warmed up.
@@ -157,7 +172,19 @@ impl OllamaManager {
             };
         };
 
-        if !has_model_in_tags(&tags_body, &self.config.model) {
+        let installed = parse_installed_models(&tags_body);
+        let chosen_model = if has_model_in_tags(&tags_body, &self.config.model) {
+            self.config.model.clone()
+        } else if let Some(fallback_model) =
+            pick_best_available_model(&self.config.model, &installed)
+        {
+            info!(
+                requested = %self.config.model,
+                selected = %fallback_model,
+                "Configured Ollama model not found; auto-selecting installed model"
+            );
+            fallback_model
+        } else {
             let detail = format!(
                 "Model '{}' not found. Run: ollama pull {}",
                 self.config.model, self.config.model
@@ -168,11 +195,15 @@ impl OllamaManager {
                 detail,
                 started_server: did_start,
             };
+        };
+
+        if let Ok(mut m) = self.active_model.lock() {
+            *m = chosen_model.clone();
         }
 
         let warm_url = format!("{}/api/generate", self.config.ollama_url);
         let warm_body = json!({
-            "model": self.config.model,
+            "model": chosen_model,
             "prompt": "",
             "stream": false,
             "keep_alive": self.config.keep_alive,
@@ -212,7 +243,7 @@ impl OllamaManager {
         self.set_error("");
         InitResult {
             status: OllamaStatus::Ok,
-            detail: format!("Ollama ready with {}", self.config.model),
+            detail: format!("Ollama ready with {chosen_model}"),
             started_server: did_start,
         }
     }
@@ -234,7 +265,7 @@ impl OllamaManager {
 
         let url = format!("{}/api/chat", self.config.ollama_url);
         let body = json!({
-            "model": self.config.model,
+            "model": self.active_model(),
             "stream": false,
             "keep_alive": self.config.keep_alive,
             "options": {
@@ -378,6 +409,61 @@ pub fn find_ollama_executable() -> Option<PathBuf> {
     None
 }
 
+/// Extracts unique installed model names from Ollama's `GET /api/tags` JSON response.
+pub fn parse_installed_models(tags_json: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Value>(tags_json) else {
+        return Vec::new();
+    };
+    let Some(models) = val.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in models {
+        let candidate = entry
+            .get("name")
+            .or_else(|| entry.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = candidate {
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Picks the requested model when installed, otherwise a preferred lightweight model,
+/// otherwise the first installed model.
+pub fn pick_best_available_model(requested: &str, installed: &[String]) -> Option<String> {
+    if installed.is_empty() {
+        return None;
+    }
+    let req = requested.trim();
+    if !req.is_empty() {
+        if let Some(exact) = installed.iter().find(|m| m.eq_ignore_ascii_case(req)) {
+            return Some(exact.clone());
+        }
+    }
+    const PREFERRED: &[&str] = &[
+        "qwen2.5:0.5b",
+        "qwen2.5:1.5b",
+        "llama3.2:1b",
+        "gemma2:2b",
+        "phi3:mini",
+    ];
+    for pref in PREFERRED {
+        if let Some(found) = installed.iter().find(|m| m.eq_ignore_ascii_case(pref)) {
+            return Some(found.clone());
+        }
+    }
+    Some(installed[0].clone())
+}
+
 /// Checks whether `target_model` exists in an Ollama `/api/tags` JSON payload.
 pub fn has_model_in_tags(tags_json: &str, target_model: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(tags_json) else {
@@ -442,6 +528,18 @@ mod tests {
         assert!(has_model_in_tags(tags, "llama3:latest"));
         assert!(!has_model_in_tags(tags, "mistral:7b"));
         assert!(!has_model_in_tags("{bad", "qwen2.5:0.5b"));
+
+        let parsed = parse_installed_models(tags);
+        assert_eq!(parsed, vec!["qwen2.5:0.5b", "llama3:latest"]);
+        assert_eq!(
+            pick_best_available_model("missing:tag", &parsed).as_deref(),
+            Some("qwen2.5:0.5b")
+        );
+        assert_eq!(
+            pick_best_available_model("llama3:latest", &parsed).as_deref(),
+            Some("llama3:latest")
+        );
+        assert!(pick_best_available_model("any", &[]).is_none());
     }
 
     #[test]
@@ -501,32 +599,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_model_not_found_and_disabled() {
-        let app = Router::new().route(
-            "/api/tags",
-            get(|| async { Json(json!({ "models": [{ "name": "other:1b" }] })) }),
-        );
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+    async fn reports_model_not_found_auto_fallback_and_disabled() {
+        // 1. Empty models list -> ModelNotFound
+        let empty_app =
+            Router::new().route("/api/tags", get(|| async { Json(json!({ "models": [] })) }));
+        let empty_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let empty_addr = empty_listener.local_addr().unwrap();
+        let empty_task = tokio::spawn(async move {
+            let _ = axum::serve(empty_listener, empty_app).await;
         });
 
         let missing_cfg = AiConfig {
-            ollama_url: format!("http://{addr}"),
+            ollama_url: format!("http://{empty_addr}"),
             model: "qwen2.5:0.5b".to_string(),
             ..AiConfig::default()
         };
         let mgr = OllamaManager::new(missing_cfg);
         assert_eq!(mgr.initialize().await.status, OllamaStatus::ModelNotFound);
+        empty_task.abort();
 
+        // 2. Installed alternative model -> smart fallback selects it automatically
+        let alt_app = Router::new()
+            .route(
+                "/api/tags",
+                get(|| async { Json(json!({ "models": [{ "name": "other:1b" }] })) }),
+            )
+            .route(
+                "/api/generate",
+                post(|| async { Json(json!({ "done": true })) }),
+            );
+        let alt_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let alt_addr = alt_listener.local_addr().unwrap();
+        let alt_task = tokio::spawn(async move {
+            let _ = axum::serve(alt_listener, alt_app).await;
+        });
+
+        let alt_cfg = AiConfig {
+            ollama_url: format!("http://{alt_addr}"),
+            model: "qwen2.5:0.5b".to_string(),
+            ..AiConfig::default()
+        };
+        let mgr_alt = OllamaManager::new(alt_cfg);
+        assert_eq!(mgr_alt.initialize().await.status, OllamaStatus::Ok);
+        assert_eq!(mgr_alt.active_model(), "other:1b");
+        alt_task.abort();
+
+        // 3. Disabled config -> Disabled
         let disabled_cfg = AiConfig {
             enabled: false,
             ..AiConfig::default()
         };
         let mgr_off = OllamaManager::new(disabled_cfg);
         assert_eq!(mgr_off.initialize().await.status, OllamaStatus::Disabled);
-
-        server_task.abort();
     }
 }

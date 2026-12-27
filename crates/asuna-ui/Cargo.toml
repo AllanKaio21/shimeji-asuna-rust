@@ -10,11 +10,15 @@ license.workspace = true
 ab_glyph.workspace = true
 asuna-core = { path = "../asuna-core" }
 asuna-engine = { path = "../asuna-engine" }
+asuna-integrations = { path = "../asuna-integrations" }
+asuna-win32 = { path = "../asuna-win32" }
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true

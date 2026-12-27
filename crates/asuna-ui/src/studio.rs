@@ -8,9 +8,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use asuna_core::{
-    AiConfig, AiMessages, AllowedFlag, RgbaColor, ScalingFilter, ShimejiSettings, ThemeConfig,
-    ThemePreset, DEFAULT_CONFIG_PATH, DEFAULT_SETTINGS_PATH, DEFAULT_THEME_PATH,
+    AiConfig, AiMessages, AllowedFlag, MoodBlock, MoodSchedule, RgbaColor, ScalingFilter,
+    ShimejiSettings, ThemeConfig, ThemePreset, DEFAULT_CONFIG_PATH, DEFAULT_SETTINGS_PATH,
+    DEFAULT_THEME_PATH,
 };
+use asuna_integrations::{
+    build_geocoding_url, parse_geocoding_json, parse_installed_models, GeoLocation,
+};
+use asuna_win32::{is_run_on_startup_enabled, set_run_on_startup};
 use eframe::egui::{
     self, Color32, ColorImage, Margin, RichText, Rounding, Stroke, TextureHandle, Vec2,
 };
@@ -98,9 +103,12 @@ enum SettingsTab {
     Behaviors,
     Windows,
     AiConfig,
+    MoodSchedule,
     ThemeDesigner,
     StatsAbout,
 }
+
+const STARTUP_VALUE_NAME: &str = "ShimejiRust";
 
 /// Launches the `eframe`/`egui` Studio window.
 pub fn run_studio(
@@ -109,22 +117,30 @@ pub fn run_studio(
     control_port: Option<u16>,
     behavior_names: Vec<String>,
 ) -> Result<(), String> {
+    ShimejiSettings::ensure_default_files(&base_dir);
     let settings = ShimejiSettings::load_from_path(&base_dir.join(DEFAULT_SETTINGS_PATH));
     let theme =
         ThemeConfig::load_from_path(&base_dir.join(DEFAULT_THEME_PATH), &settings.theme_preset);
     let ai_config = AiConfig::load_from_path(&base_dir.join(DEFAULT_CONFIG_PATH));
     let messages = AiMessages::load_for_language(&base_dir, &settings.language);
+    let mood_blocks = MoodSchedule::load(
+        base_dir.join(&ai_config.mood_schedule_file),
+        ai_config.mood_schedule_enabled,
+        &messages,
+    )
+    .blocks()
+    .to_vec();
     let image_sets = ShimejiSettings::discover_image_sets(&base_dir);
     let languages = AiMessages::available_languages(&base_dir);
+    let run_on_startup = is_run_on_startup_enabled(STARTUP_VALUE_NAME);
+    let weather_city_query = ai_config.weather_city.clone();
+    let mascot_name = settings.active_mascot_name().to_string();
 
     let (title, initial_size) = match mode {
-        StudioMode::TrayPanel => (
-            format!("{} — Painel", settings.shimeji_name_override),
-            [330.0, 560.0],
-        ),
+        StudioMode::TrayPanel => (format!("{mascot_name} — Painel"), [330.0, 560.0]),
         StudioMode::Settings | StudioMode::Stats => (
-            format!("{} — Configurações Studio", settings.shimeji_name_override),
-            [920.0, 660.0],
+            format!("{mascot_name} — Configurações Studio"),
+            [940.0, 680.0],
         ),
     };
 
@@ -133,9 +149,9 @@ pub fn run_studio(
         .with_min_inner_size(if mode == StudioMode::TrayPanel {
             [300.0, 480.0]
         } else {
-            [760.0, 540.0]
+            [780.0, 560.0]
         })
-        .with_title(title)
+        .with_title(title.clone())
         .with_always_on_top();
 
     let options = eframe::NativeOptions {
@@ -156,6 +172,7 @@ pub fn run_studio(
         theme,
         ai_config,
         messages,
+        mood_blocks,
         image_sets,
         languages,
         behavior_names,
@@ -164,18 +181,24 @@ pub fn run_studio(
         new_blacklist: String::new(),
         panel_show_allowed: false,
         panel_show_lang: false,
+        run_on_startup,
+        installed_models: Vec::new(),
+        weather_city_query,
+        city_results: Vec::new(),
+        city_search_rx: None,
+        city_search_status: None,
         status_toast: None,
         ollama_test_rx: None,
         ollama_test_status: None,
         snapshot: StudioSnapshot::default(),
         last_poll: Instant::now() - Duration::from_secs(5),
         avatar_tex: None,
-        avatar_attempted: false,
+        avatar_set_key: String::new(),
         applied_theme_sig: None,
     };
 
     eframe::run_native(
-        "Shimeji-Asuna Studio",
+        &title,
         options,
         Box::new(move |_cc| Ok(Box::new(app_state))),
     )
@@ -191,6 +214,7 @@ struct StudioApp {
     theme: ThemeConfig,
     ai_config: AiConfig,
     messages: AiMessages,
+    mood_blocks: Vec<MoodBlock>,
     image_sets: Vec<String>,
     languages: Vec<String>,
     behavior_names: Vec<String>,
@@ -199,26 +223,32 @@ struct StudioApp {
     new_blacklist: String,
     panel_show_allowed: bool,
     panel_show_lang: bool,
+    run_on_startup: bool,
+    installed_models: Vec<String>,
+    weather_city_query: String,
+    city_results: Vec<GeoLocation>,
+    city_search_rx: Option<Receiver<Result<Vec<GeoLocation>, String>>>,
+    city_search_status: Option<String>,
     status_toast: Option<(String, Instant)>,
-    ollama_test_rx: Option<Receiver<String>>,
+    ollama_test_rx: Option<Receiver<(String, Vec<String>)>>,
     ollama_test_status: Option<String>,
     snapshot: StudioSnapshot,
     last_poll: Instant,
     avatar_tex: Option<TextureHandle>,
-    avatar_attempted: bool,
+    avatar_set_key: String,
     applied_theme_sig: Option<String>,
 }
 
 impl StudioApp {
     fn ensure_avatar(&mut self, ctx: &egui::Context) {
-        if self.avatar_attempted {
+        let dir = self.settings.active_mascot_dir(&self.base_dir);
+        let key = dir.to_string_lossy().to_string();
+        if self.avatar_set_key == key {
             return;
         }
-        self.avatar_attempted = true;
-        let candidates = [
-            self.base_dir.join("img/Asuna/shime1.png"),
-            self.base_dir.join("img/icon.png"),
-        ];
+        self.avatar_set_key = key;
+        self.avatar_tex = None;
+        let candidates = [dir.join("shime1.png"), self.base_dir.join("img/icon.png")];
         for path in candidates {
             if path.is_file() {
                 if let Ok(img) = image::open(&path) {
@@ -226,7 +256,7 @@ impl StudioApp {
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                     self.avatar_tex = Some(ctx.load_texture(
-                        "asuna_avatar",
+                        "mascot_avatar",
                         color_img,
                         egui::TextureOptions::LINEAR,
                     ));
@@ -338,20 +368,25 @@ impl StudioApp {
         let r3 = self
             .ai_config
             .save_to_path(&self.base_dir.join(DEFAULT_CONFIG_PATH));
-        match (r1, r2, r3) {
-            (Ok(()), Ok(()), Ok(())) => {
+        let r4 = MoodSchedule::save_blocks_to_path(
+            &self.mood_blocks,
+            &self.base_dir.join(&self.ai_config.mood_schedule_file),
+        );
+        match (r1, r2, r3, r4) {
+            (Ok(()), Ok(()), Ok(()), Ok(())) => {
                 self.messages =
                     AiMessages::load_for_language(&self.base_dir, &self.settings.language);
                 self.send_command(StudioCommand::ReloadAll);
                 self.set_toast("Configurações salvas e aplicadas ao vivo!");
                 true
             }
-            (e1, e2, e3) => {
+            (e1, e2, e3, e4) => {
                 self.set_toast(format!(
-                    "Erro ao salvar: {:?} {:?} {:?}",
+                    "Erro ao salvar: {:?} {:?} {:?} {:?}",
                     e1.err(),
                     e2.err(),
-                    e3.err()
+                    e3.err(),
+                    e4.err()
                 ));
                 false
             }
@@ -366,20 +401,43 @@ impl StudioApp {
             }
             StudioMode::Settings => {
                 self.active_tab = SettingsTab::General;
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(920.0, 660.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(940.0, 680.0)));
             }
             StudioMode::Stats => {
                 self.active_tab = SettingsTab::StatsAbout;
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(920.0, 660.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(940.0, 680.0)));
             }
         }
     }
 
     fn poll_ollama_test(&mut self) {
         if let Some(ref rx) = self.ollama_test_rx {
-            if let Ok(result) = rx.try_recv() {
+            if let Ok((result, models)) = rx.try_recv() {
                 self.ollama_test_status = Some(result);
+                if !models.is_empty() {
+                    self.installed_models = models;
+                }
                 self.ollama_test_rx = None;
+            }
+        }
+        if let Some(ref rx) = self.city_search_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(list) if !list.is_empty() => {
+                        self.city_search_status =
+                            Some(format!("{} cidade(s) encontrada(s)", list.len()));
+                        self.city_results = list;
+                    }
+                    Ok(_) => {
+                        self.city_results.clear();
+                        self.city_search_status = Some("Nenhuma cidade encontrada.".into());
+                    }
+                    Err(err) => {
+                        self.city_results.clear();
+                        self.city_search_status = Some(err);
+                    }
+                }
+                self.city_search_rx = None;
             }
         }
     }
@@ -388,10 +446,23 @@ impl StudioApp {
         let url = self.ai_config.ollama_url.clone();
         let (tx, rx) = mpsc::channel();
         self.ollama_test_rx = Some(rx);
-        self.ollama_test_status = Some("Testando conexão com Ollama...".into());
+        self.ollama_test_status = Some("Conectando e listando modelos...".into());
         std::thread::spawn(move || {
-            let msg = test_ollama_endpoint(&url);
-            let _ = tx.send(msg);
+            let res = test_and_list_ollama_models(&url);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn trigger_city_search(&mut self) {
+        let query = self.weather_city_query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.city_search_rx = Some(rx);
+        self.city_search_status = Some("Buscando cidade...".into());
+        std::thread::spawn(move || {
+            let _ = tx.send(search_city_blocking(&query));
         });
     }
 
@@ -422,7 +493,7 @@ impl StudioApp {
                             }
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(&self.settings.shimeji_name_override)
+                                    RichText::new(self.settings.active_mascot_name())
                                         .size(18.0)
                                         .strong()
                                         .color(p1),
@@ -640,7 +711,7 @@ impl StudioApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(&self.settings.shimeji_name_override)
+                        RichText::new(self.settings.active_mascot_name())
                             .size(18.0)
                             .strong()
                             .color(p1),
@@ -657,6 +728,7 @@ impl StudioApp {
                     (SettingsTab::Behaviors, "Comportamentos & Ações"),
                     (SettingsTab::Windows, "Janelas Interativas"),
                     (SettingsTab::AiConfig, "IA & ai_config"),
+                    (SettingsTab::MoodSchedule, "Humor (Horários)"),
                     (SettingsTab::ThemeDesigner, "Tema & Menu"),
                     (SettingsTab::StatsAbout, "Estatísticas & Sobre"),
                 ] {
@@ -688,6 +760,7 @@ impl StudioApp {
                     SettingsTab::Behaviors => self.tab_behaviors(ui),
                     SettingsTab::Windows => self.tab_windows(ui),
                     SettingsTab::AiConfig => self.tab_ai_config(ui),
+                    SettingsTab::MoodSchedule => self.tab_mood_schedule(ui),
                     SettingsTab::ThemeDesigner => self.tab_theme_designer(ui),
                     SettingsTab::StatsAbout => self.tab_stats_about(ui),
                 });
@@ -705,6 +778,14 @@ impl StudioApp {
                 &mut self.settings.always_show_info,
                 "Sempre mostrar tela de informações",
             );
+            if ui
+                .checkbox(&mut self.run_on_startup, "Iniciar com o Windows")
+                .changed()
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = set_run_on_startup(STARTUP_VALUE_NAME, &exe, self.run_on_startup);
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Nome exibido:");
@@ -896,7 +977,10 @@ impl StudioApp {
         });
         if let Some(name) = test_behavior {
             self.send_command(StudioCommand::SetBehavior { name: name.clone() });
-            self.set_toast(format!("Executando '{name}' na Asuna!"));
+            self.set_toast(format!(
+                "Executando '{name}' em {}!",
+                self.settings.active_mascot_name()
+            ));
         }
     }
 
@@ -978,10 +1062,46 @@ impl StudioApp {
         let theme_copy = self.theme.clone();
         let mut do_test_ollama = false;
         let mut do_reconnect_ollama = false;
+        let installed_snapshot = self.installed_models.clone();
         card(ui, &theme_copy, |ui| {
-            ui.checkbox(&mut self.ai_config.enabled, "Ativar cérebro IA (Ollama)");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.ai_config.enabled, "Ativar cérebro IA (Ollama)");
+                if ui.small_button("Perfil: Ollama Local").clicked() {
+                    self.ai_config.enabled = true;
+                    self.ai_config.ollama_url = "http://127.0.0.1:11434".into();
+                }
+                if ui.small_button("Perfil: Clássico (sem IA)").clicked() {
+                    self.ai_config.enabled = false;
+                }
+            });
             labeled_edit(ui, "URL do Ollama:", &mut self.ai_config.ollama_url);
-            labeled_edit(ui, "Modelo:", &mut self.ai_config.model);
+            ui.horizontal(|ui| {
+                ui.label("Modelo:");
+                if !installed_snapshot.is_empty() {
+                    egui::ComboBox::from_id_salt("ollama_model_combo")
+                        .selected_text(&self.ai_config.model)
+                        .show_ui(ui, |ui| {
+                            for m in &installed_snapshot {
+                                ui.selectable_value(&mut self.ai_config.model, m.clone(), m);
+                            }
+                        });
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ai_config.model)
+                        .desired_width(ui.available_width()),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "Personalidade / System Prompt (opcional — use {name} para o nome do mascote):",
+                )
+                .small(),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.ai_config.system_prompt)
+                    .desired_rows(3)
+                    .desired_width(ui.available_width()),
+            );
             labeled_edit(ui, "Keep-Alive:", &mut self.ai_config.keep_alive);
             ui.horizontal(|ui| {
                 ui.label("num_ctx:");
@@ -997,7 +1117,7 @@ impl StudioApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Testar Ollama agora").clicked() {
+                if ui.button("Detectar modelos / Testar Ollama").clicked() {
                     do_test_ollama = true;
                 }
                 if ui.button("Reconectar no mascote").clicked() {
@@ -1048,7 +1168,11 @@ impl StudioApp {
             "Integrações (LoL, Mídia, Webhook, Clima, Humor & Cursor)",
             &self.theme,
         );
-        card(ui, &self.theme, |ui| {
+        let theme_int = self.theme.clone();
+        let mut do_city_search = false;
+        let city_hits = self.city_results.clone();
+        let city_status = self.city_search_status.clone();
+        card(ui, &theme_int, |ui| {
             ui.checkbox(
                 &mut self.ai_config.lol_enabled,
                 "League of Legends (Live Client API)",
@@ -1094,6 +1218,32 @@ impl StudioApp {
                 &mut self.ai_config.weather_enabled,
                 "Clima real (Open-Meteo)",
             );
+            ui.horizontal(|ui| {
+                ui.label("Cidade:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.weather_city_query).desired_width(180.0),
+                );
+                if ui.button("Buscar cidade").clicked() {
+                    do_city_search = true;
+                }
+                if let Some(ref st) = city_status {
+                    ui.label(st);
+                }
+            });
+            if !city_hits.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for loc in &city_hits {
+                        if ui.small_button(loc.display_label()).clicked() {
+                            self.ai_config.weather_city = loc.display_label();
+                            self.ai_config.weather_latitude = loc.latitude;
+                            self.ai_config.weather_longitude = loc.longitude;
+                            self.city_results.clear();
+                            self.city_search_status =
+                                Some(format!("Selecionado: {}", loc.display_label()));
+                        }
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Latitude:");
                 ui.add(egui::DragValue::new(&mut self.ai_config.weather_latitude).speed(0.01));
@@ -1143,6 +1293,101 @@ impl StudioApp {
                 &mut self.ai_config.sticky_note_file,
             );
         });
+        if do_city_search {
+            self.trigger_city_search();
+        }
+    }
+
+    fn tab_mood_schedule(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "Agenda de Humor por Horário (mood_schedule.json)",
+            &self.theme,
+        );
+        let theme_copy = self.theme.clone();
+        let mut remove_idx = None;
+        let mut add_block = false;
+        card(ui, &theme_copy, |ui| {
+            ui.checkbox(
+                &mut self.ai_config.mood_schedule_enabled,
+                "Ativar agenda de humor automática",
+            );
+            ui.add_space(6.0);
+            for (idx, block) in self.mood_blocks.iter_mut().enumerate() {
+                egui::Frame::default()
+                    .fill(to_c32(theme_copy.secondary2))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Bloco:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut block.name).desired_width(150.0),
+                            );
+                            ui.label("De:");
+                            let mut sh = block.start_hour as i32;
+                            if ui
+                                .add(egui::DragValue::new(&mut sh).range(0..=23).suffix("h"))
+                                .changed()
+                            {
+                                block.start_hour = sh as u8;
+                            }
+                            ui.label("Até:");
+                            let mut eh = block.end_hour as i32;
+                            if ui
+                                .add(egui::DragValue::new(&mut eh).range(0..=23).suffix("h"))
+                                .changed()
+                            {
+                                block.end_hour = eh as u8;
+                            }
+                            ui.label("Anim:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut block.default_animation)
+                                    .desired_width(110.0),
+                            );
+                            if ui.small_button("Remover").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                        labeled_edit(ui, "Tom IA:", &mut block.ollama_tone_hint);
+                        let mut joined = block.fallback_messages.join("\n");
+                        ui.label(RichText::new("Frases offline (1 por linha):").small());
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut joined)
+                                    .desired_rows(2)
+                                    .desired_width(ui.available_width()),
+                            )
+                            .changed()
+                        {
+                            block.fallback_messages = joined
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+            if ui.button("+ Adicionar bloco de humor").clicked() {
+                add_block = true;
+            }
+        });
+        if let Some(i) = remove_idx {
+            self.mood_blocks.remove(i);
+        }
+        if add_block {
+            self.mood_blocks.push(MoodBlock::new(
+                "CUSTOM_MOOD",
+                12,
+                14,
+                "WAVE",
+                1.0,
+                "friendly and playful",
+                vec!["Olá! Hora de um intervalo~".into()],
+            ));
+        }
     }
 
     fn tab_theme_designer(&mut self, ui: &mut egui::Ui) {
@@ -1151,7 +1396,7 @@ impl StudioApp {
         card(ui, &theme_copy, |ui| {
             ui.checkbox(
                 &mut self.settings.use_custom_themed_menu,
-                "Usar Menu Estilizado Asuna (bordas arredondadas, sombra suave e cores do tema)",
+                "Usar Menu Estilizado (bordas arredondadas, sombra suave e cores do tema)",
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -1535,7 +1780,7 @@ fn http_post_loopback(port: u16, path: &str, body: &str) -> bool {
     stream.write_all(req.as_bytes()).is_ok()
 }
 
-fn test_ollama_endpoint(base_url: &str) -> String {
+fn test_and_list_ollama_models(base_url: &str) -> (String, Vec<String>) {
     let trimmed = base_url.trim().trim_end_matches('/');
     let host_port = trimmed
         .strip_prefix("http://")
@@ -1548,28 +1793,57 @@ fn test_ollama_endpoint(base_url: &str) -> String {
     let addr = if let Ok(a) = host_port.parse() {
         a
     } else {
-        return format!("Endpoint inválido: {host_port}");
+        return (format!("Endpoint inválido: {host_port}"), Vec::new());
     };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return format!("Offline ({host_port})");
+        return (format!("Offline ({host_port})"), Vec::new());
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let req = format!("GET /api/tags HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
-        return "Falha ao enviar request".into();
+        return ("Falha ao enviar request".into(), Vec::new());
     }
     let mut raw = String::new();
     let _ = stream.read_to_string(&mut raw);
-    if raw.contains("200 OK") {
-        "Online! (/api/tags OK)".into()
-    } else {
-        "Respondeu com status inesperado".into()
+    if !raw.contains("200 OK") {
+        return ("Respondeu com status inesperado".into(), Vec::new());
     }
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let models = parse_installed_models(body);
+    (
+        format!("Online! ({} modelo(s) encontrado(s))", models.len()),
+        models,
+    )
 }
 
-/// Checks if a sprite exists under `base_dir` (tiny utility for Studio callers).
+fn search_city_blocking(query: &str) -> Result<Vec<GeoLocation>, String> {
+    let url = build_geocoding_url(query);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Erro runtime: {e}"))?;
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("Erro HTTP: {e}"))?;
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("Falha ao buscar cidade: {e}"))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Falha ao ler resposta: {e}"))?;
+        Ok(parse_geocoding_json(&text))
+    })
+}
+
+/// Checks if a sprite exists under `base_dir` for the given settings.
 pub fn default_avatar_path(base_dir: &Path) -> Option<PathBuf> {
-    let p = base_dir.join("img/Asuna/shime1.png");
+    let settings = ShimejiSettings::load_from_path(&base_dir.join(DEFAULT_SETTINGS_PATH));
+    let p = settings.active_mascot_dir(base_dir).join("shime1.png");
     if p.is_file() {
         Some(p)
     } else {
