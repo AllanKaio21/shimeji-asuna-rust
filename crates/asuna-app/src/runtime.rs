@@ -217,6 +217,10 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
         }
     };
     let control_port = control_server.as_ref().map(|s| s.port()).unwrap_or(0);
+    let control_port_file = std::env::temp_dir().join("shimeji_control_port.txt");
+    if control_port > 0 {
+        let _ = std::fs::write(&control_port_file, control_port.to_string());
+    }
 
     let trash_guard = Arc::new(TrashSafetyGuard::new(base_dir));
     let (bridge, mut effect_rx) = start_background_services(
@@ -332,7 +336,8 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
                         );
                     }
                     StudioCommand::FollowCursor => {
-                        mgr.follow_cursor_all();
+                        let active = mgr.toggle_follow_cursor();
+                        ui.set_following_cursor(active);
                     }
                     StudioCommand::ReduceToOne => {
                         mgr.reduce_to_one();
@@ -369,7 +374,8 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
                     }
                     StudioCommand::SetBehavior { name } => {
                         if let Some(id) = mgr.primary_mascot().map(|m| m.id) {
-                            let _ = mgr.set_behavior(id, &name);
+                            let _ = mgr.trigger_behavior_for_test(id, &name);
+                            ui.set_following_cursor(mgr.is_following_cursor());
                         }
                     }
                     StudioCommand::ToggleAllowed { flag } => {
@@ -406,7 +412,8 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
         if !mgr.is_paused() && now_ms.saturating_sub(last_cursor_poll_ms) >= 100 {
             last_cursor_poll_ms = now_ms;
             if let Some(bounds) = primary_bounds {
-                let suppressed = bridge.is_in_lol_game() || fg_fullscreen;
+                let suppressed =
+                    bridge.is_in_lol_game() || fg_fullscreen || mgr.is_following_cursor();
                 if let Some(ev) = cursor_ctrl.tick(now_ms, bounds, primary_idle, suppressed) {
                     handle_cursor_event(
                         ev,
@@ -528,6 +535,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
         }
 
         // Render sprites & reposition overlays
+        ui.set_following_cursor(mgr.is_following_cursor());
         ui.sync_mascots(mgr.mascots(), work_area);
 
         // Publish telemetry snapshot to Studio control endpoint every ~10 frames
@@ -547,6 +555,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
                     primary_count: estats.primary_count,
                     transient_count: estats.transient_count,
                     paused: estats.paused,
+                    following_cursor: estats.following_cursor,
                     fps: measured_fps,
                     ollama_status: bstat.ollama_status,
                     ollama_detail: bstat.ollama_detail,
@@ -579,6 +588,9 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     }
 
     host.studio.close();
+    if control_port > 0 {
+        let _ = std::fs::remove_file(&control_port_file);
+    }
     if let Some(srv) = control_server {
         runtime.block_on(srv.stop());
     }
@@ -1344,7 +1356,8 @@ fn handle_ui_command(
             let _ = mgr.spawn_mascot(Point::new(x, work_area.y + 80), "Fall", false);
         }
         UiCommand::FollowCursor => {
-            mgr.follow_cursor_all();
+            let active = mgr.toggle_follow_cursor();
+            ui.set_following_cursor(active);
         }
         UiCommand::ReduceToOne => {
             mgr.reduce_to_one();
@@ -1387,7 +1400,8 @@ fn handle_ui_command(
         }
         UiCommand::SetBehavior { mascot_id, name } => {
             if let Some(id) = mascot_id.or_else(|| mgr.primary_mascot().map(|m| m.id)) {
-                let _ = mgr.set_behavior(id, &name);
+                let _ = mgr.trigger_behavior_for_test(id, &name);
+                ui.set_following_cursor(mgr.is_following_cursor());
             }
         }
         UiCommand::DismissMascot(id) => {

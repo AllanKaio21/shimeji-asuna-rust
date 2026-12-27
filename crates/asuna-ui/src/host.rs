@@ -30,6 +30,7 @@ pub struct DesktopUiHost {
     font: FontRenderer,
     theme: ThemeConfig,
     opacity_alpha: u8,
+    following_cursor: bool,
     tx: Sender<UiCommand>,
     rx: Receiver<UiCommand>,
     mascot_windows: HashMap<MascotId, RenderedMascot>,
@@ -65,6 +66,7 @@ impl DesktopUiHost {
             font: FontRenderer::load_system_bold(),
             theme: ThemeConfig::default(),
             opacity_alpha: 255,
+            following_cursor: false,
             tx,
             rx,
             mascot_windows: HashMap::new(),
@@ -90,6 +92,10 @@ impl DesktopUiHost {
     pub fn set_opacity_percent(&mut self, percent: u8) {
         let clamped = percent.clamp(10, 100);
         self.opacity_alpha = ((clamped as f32 / 100.0) * 255.0).round() as u8;
+    }
+
+    pub fn set_following_cursor(&mut self, following: bool) {
+        self.following_cursor = following;
     }
 
     /// Updates the system tray icon and tooltip text live.
@@ -337,7 +343,7 @@ impl DesktopUiHost {
         is_caged: bool,
         mascot_id: Option<MascotId>,
     ) -> Option<UiCommand> {
-        let model = build_context_menu(
+        let mut model = build_context_menu(
             messages,
             visible_behaviors,
             settings,
@@ -346,6 +352,9 @@ impl DesktopUiHost {
             self.sticky_state.is_visible(),
             mascot_id,
         );
+        if self.following_cursor {
+            model.set_command_checked(&UiCommand::FollowCursor, true);
+        }
         if settings.use_custom_themed_menu {
             return track_themed_popup_menu(screen_pos, work_area, &model, &self.font, &self.theme);
         }

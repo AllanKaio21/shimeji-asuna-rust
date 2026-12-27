@@ -66,6 +66,8 @@ pub struct StudioSnapshot {
     pub primary_count: usize,
     pub transient_count: usize,
     pub paused: bool,
+    #[serde(default)]
+    pub following_cursor: bool,
     pub fps: f32,
     pub ollama_status: String,
     pub ollama_detail: String,
@@ -159,6 +161,7 @@ pub fn run_studio(
         ..Default::default()
     };
 
+    let control_port = control_port.or_else(discover_live_control_port);
     let app_state = StudioApp {
         mode,
         active_tab: if mode == StudioMode::Stats {
@@ -361,13 +364,14 @@ impl StudioApp {
     }
 
     fn poll_snapshot(&mut self) {
-        let Some(port) = self.control_port else {
-            return;
-        };
         if self.last_poll.elapsed() < Duration::from_millis(900) {
             return;
         }
         self.last_poll = Instant::now();
+        let Some(port) = self.control_port.or_else(discover_live_control_port) else {
+            return;
+        };
+        self.control_port = Some(port);
         if let Some(json) = http_get_loopback(port, "/state") {
             if let Ok(snap) = serde_json::from_str::<StudioSnapshot>(&json) {
                 self.snapshot = snap;
@@ -375,12 +379,25 @@ impl StudioApp {
         }
     }
 
-    fn send_command(&mut self, cmd: StudioCommand) {
-        if let Some(port) = self.control_port {
-            if let Ok(body) = serde_json::to_string(&cmd) {
-                let _ = http_post_loopback(port, "/command", &body);
+    fn send_command(&mut self, cmd: StudioCommand) -> bool {
+        let Ok(body) = serde_json::to_string(&cmd) else {
+            return false;
+        };
+        let port = self.control_port.or_else(discover_live_control_port);
+        if let Some(p) = port {
+            self.control_port = Some(p);
+            if http_post_loopback(p, "/command", &body) {
+                return true;
             }
         }
+        // Retry once after re-discovering a restarted host's control port
+        if let Some(p) = discover_live_control_port() {
+            self.control_port = Some(p);
+            if http_post_loopback(p, "/command", &body) {
+                return true;
+            }
+        }
+        false
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -561,8 +578,23 @@ impl StudioApp {
                     if full_btn(ui, bw, bh, "Chamar Shimeji", true, &self.theme) {
                         self.send_command(StudioCommand::SpawnAnother);
                     }
-                    if full_btn(ui, bw, bh, "Seguir o cursor", false, &self.theme) {
-                        self.send_command(StudioCommand::FollowCursor);
+                    let follow_label = if self.snapshot.following_cursor {
+                        "Seguir o cursor ✓"
+                    } else {
+                        "Seguir o cursor"
+                    };
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        follow_label,
+                        self.snapshot.following_cursor,
+                        &self.theme,
+                    ) && !self.send_command(StudioCommand::FollowCursor)
+                    {
+                        self.set_toast(
+                            "Não foi possível conectar ao Shimeji em execução. Abra o shimeji.exe primeiro.",
+                        );
                     }
                     if full_btn(ui, bw, bh, "Reduzir para um", false, &self.theme) {
                         self.send_command(StudioCommand::ReduceToOne);
@@ -1070,11 +1102,16 @@ impl StudioApp {
                 });
         });
         if let Some(name) = test_behavior {
-            self.send_command(StudioCommand::SetBehavior { name: name.clone() });
-            self.set_toast(format!(
-                "Executando '{name}' em {}!",
-                self.settings.active_mascot_name()
-            ));
+            if self.send_command(StudioCommand::SetBehavior { name: name.clone() }) {
+                self.set_toast(format!(
+                    "Executando '{name}' em {}!",
+                    self.settings.active_mascot_name()
+                ));
+            } else {
+                self.set_toast(
+                    "Não foi possível conectar ao Shimeji em execução. Abra o shimeji.exe primeiro.",
+                );
+            }
         }
     }
 
@@ -2053,6 +2090,16 @@ fn color_row(ui: &mut egui::Ui, label: &str, color: &mut RgbaColor) -> bool {
     changed
 }
 
+fn discover_live_control_port() -> Option<u16> {
+    let path = std::env::temp_dir().join("shimeji_control_port.txt");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let port = raw.trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    http_get_loopback(port, "/state").map(|_| port)
+}
+
 fn http_get_loopback(port: u16, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().ok()?,
@@ -2062,6 +2109,7 @@ fn http_get_loopback(port: u16, path: &str) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
     let mut raw = String::new();
     let _ = stream.read_to_string(&mut raw);
     let (_, body) = raw.split_once("\r\n\r\n")?;
@@ -2075,12 +2123,17 @@ fn http_post_loopback(port: u16, path: &str, body: &str) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).is_ok()
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    raw.contains("200 OK")
 }
 
 fn test_and_list_ollama_models(base_url: &str) -> (String, Vec<String>) {
@@ -2151,5 +2204,34 @@ pub fn default_avatar_path(base_dir: &Path) -> Option<PathBuf> {
         Some(p)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn http_post_loopback_waits_for_200_ok_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp =
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            sock.write_all(resp.as_bytes()).expect("write");
+            let _ = sock.flush();
+            req
+        });
+
+        let ok = http_post_loopback(port, "/command", r#"{"cmd":"follow_cursor"}"#);
+        let received = handle.join().expect("server thread");
+        assert!(ok, "expected http_post_loopback to confirm 200 OK");
+        assert!(received.contains("POST /command HTTP/1.1"));
+        assert!(received.contains(r#"{"cmd":"follow_cursor"}"#));
     }
 }

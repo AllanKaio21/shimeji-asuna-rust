@@ -215,6 +215,7 @@ pub struct EngineStats {
     pub primary_count: usize,
     pub transient_count: usize,
     pub paused: bool,
+    pub following_cursor: bool,
     pub mascots: Vec<MascotStatSnapshot>,
 }
 
@@ -225,6 +226,8 @@ pub struct MascotManager {
     env: EnvironmentState,
     policy: BehaviorPolicy,
     paused: bool,
+    follow_cursor_mode: bool,
+    allow_next_breed_once: bool,
     mascots: Vec<Mascot>,
     rng: StdRng,
     next_id: u64,
@@ -239,6 +242,8 @@ impl MascotManager {
             env,
             policy: BehaviorPolicy::default(),
             paused: false,
+            follow_cursor_mode: false,
+            allow_next_breed_once: false,
             mascots: Vec::new(),
             rng: StdRng::from_entropy(),
             next_id: 1,
@@ -258,6 +263,8 @@ impl MascotManager {
             env,
             policy: BehaviorPolicy::default(),
             paused: false,
+            follow_cursor_mode: false,
+            allow_next_breed_once: false,
             mascots: Vec::new(),
             rng: StdRng::seed_from_u64(seed),
             next_id: 1,
@@ -280,8 +287,17 @@ impl MascotManager {
         self.paused = paused;
     }
 
-    /// Commands all non-transient, non-caged mascots to chase the mouse cursor.
-    pub fn follow_cursor_all(&mut self) -> usize {
+    pub fn is_following_cursor(&self) -> bool {
+        self.follow_cursor_mode
+    }
+
+    /// Enables or disables continuous cursor-following mode.
+    pub fn set_follow_cursor_mode(&mut self, enabled: bool) -> usize {
+        self.follow_cursor_mode = enabled;
+        if !enabled {
+            return 0;
+        }
+        self.paused = false;
         let ids: Vec<MascotId> = self
             .mascots
             .iter()
@@ -299,6 +315,148 @@ impl MascotManager {
             }
         }
         count
+    }
+
+    /// Toggles continuous cursor-following mode and returns the new state.
+    pub fn toggle_follow_cursor(&mut self) -> bool {
+        let next = !self.follow_cursor_mode;
+        self.set_follow_cursor_mode(next);
+        next
+    }
+
+    /// Commands all non-transient, non-caged mascots to chase the mouse cursor continuously.
+    pub fn follow_cursor_all(&mut self) -> usize {
+        self.set_follow_cursor_mode(true)
+    }
+
+    /// Triggers a behavior from the Settings Studio "Testar" button, unpausing, guarding
+    /// internal behaviors (`PlayGameDestroy`, `PlayGameTV`, `Dragged`), and positioning the
+    /// mascot on a valid surface so it does not abort on tick 1.
+    pub fn trigger_behavior_for_test(
+        &mut self,
+        id: MascotId,
+        behavior_name: &str,
+    ) -> Result<String, EngineError> {
+        self.paused = false;
+
+        if behavior_name == "ChaseMouse" {
+            self.set_follow_cursor_mode(true);
+            return Ok("ChaseMouse".to_string());
+        }
+        self.follow_cursor_mode = false;
+
+        let effective_name = match behavior_name {
+            "PlayGameDestroy" | "PlayGameTV" => "PlayGame",
+            "Dragged" => "Thrown",
+            other => other,
+        };
+
+        let work_area = self.env.work_area;
+        let ie_visible = self.env.active_ie.visible;
+        let ie_rect = self.env.active_ie.rect;
+
+        let Some(idx) = self.mascots.iter().position(|m| m.id == id) else {
+            return Ok(effective_name.to_string());
+        };
+        self.mascots[idx].custom_behavior = None;
+        self.mascots[idx].dragging = false;
+
+        let mut anchor = self.mascots[idx].anchor;
+        let mut look_right = self.mascots[idx].look_right;
+
+        let is_airborne_action = matches!(effective_name, "Fall" | "Thrown" | "PullUp" | "Divided");
+        let is_wall_action = matches!(
+            effective_name,
+            "ClimbAlongWall" | "ClimbHalfwayAlongWall" | "HoldOntoWall" | "FallFromWall"
+        );
+        let is_ceiling_action = matches!(
+            effective_name,
+            "ClimbAlongCeiling" | "HoldOntoCeiling" | "FallFromCeiling"
+        );
+        let is_ie_action = effective_name.contains("IE") || effective_name.contains("Ie");
+
+        if is_airborne_action {
+            if anchor.y >= work_area.bottom() - 40 {
+                anchor.y = (work_area.y + 180).min(work_area.bottom() - 160);
+            }
+            if effective_name == "Thrown" {
+                self.env.cursor.dx = if look_right { 18 } else { -18 };
+                self.env.cursor.dy = -12;
+            }
+        } else if is_wall_action {
+            if !self.env.is_on_any_wall(anchor) {
+                let dist_left = (anchor.x - work_area.x).abs();
+                let dist_right = (work_area.right() - anchor.x).abs();
+                if dist_left <= dist_right {
+                    anchor.x = work_area.x;
+                    look_right = false;
+                } else {
+                    anchor.x = work_area.right();
+                    look_right = true;
+                }
+                anchor.y = (work_area.bottom() - 220).max(work_area.y + 120);
+            }
+        } else if is_ceiling_action {
+            if !self.env.is_on_any_ceiling(anchor) {
+                anchor.x = anchor.x.clamp(work_area.x + 140, work_area.right() - 140);
+                anchor.y = work_area.y;
+            }
+        } else if is_ie_action {
+            if ie_visible {
+                let mid_x = (ie_rect.x + ie_rect.right()) / 2;
+                let mid_y = (ie_rect.y + ie_rect.bottom()) / 2;
+                if effective_name.contains("IEBottom") {
+                    anchor.x = anchor.x.clamp(ie_rect.x + 64, ie_rect.right() - 64);
+                    anchor.y = ie_rect.bottom();
+                } else if effective_name.contains("IELeftWall")
+                    || effective_name.contains("ThrowIEFromLeft")
+                {
+                    anchor.x = ie_rect.x;
+                    anchor.y = mid_y;
+                    look_right = true;
+                } else if effective_name.contains("IERightWall")
+                    || effective_name.contains("ThrowIEFromRight")
+                {
+                    anchor.x = ie_rect.right();
+                    anchor.y = mid_y;
+                    look_right = false;
+                } else if effective_name.contains("IEWall") {
+                    anchor.x = ie_rect.x;
+                    anchor.y = mid_y;
+                    look_right = true;
+                } else {
+                    // Ceiling / AlongIE / EdgeOfIE
+                    anchor.x = if effective_name.contains("LeftEdge") {
+                        ie_rect.x + 32
+                    } else if effective_name.contains("RightEdge") {
+                        ie_rect.right() - 32
+                    } else {
+                        mid_x
+                    };
+                    anchor.y = ie_rect.y;
+                }
+            } else {
+                anchor.y = work_area.bottom();
+            }
+        } else {
+            if !self.env.is_on_any_floor(anchor) {
+                anchor.y = work_area.bottom();
+            }
+            if effective_name == "PlayGame" {
+                let min_x = work_area.x + 180;
+                let max_x = (work_area.right() - 180).max(min_x);
+                anchor.x = anchor.x.clamp(min_x, max_x);
+            }
+        }
+
+        if matches!(effective_name, "Mysterious Shadow" | "PullUpShimeji") {
+            self.allow_next_breed_once = true;
+        }
+
+        self.mascots[idx].anchor = anchor;
+        self.mascots[idx].look_right = look_right;
+        self.set_behavior(id, effective_name)?;
+        Ok(effective_name.to_string())
     }
 
     /// Keeps only the first non-transient mascot (plus nothing else).
@@ -354,6 +512,7 @@ impl MascotManager {
             primary_count,
             transient_count,
             paused: self.paused,
+            following_cursor: self.follow_cursor_mode,
             mascots,
         }
     }
@@ -532,6 +691,7 @@ impl MascotManager {
 
     /// Switches a mascot to one of the 8 custom behaviors.
     pub fn set_custom_behavior(&mut self, id: MascotId, custom: CustomBehavior) {
+        self.follow_cursor_mode = false;
         if let Some(m) = self.mascots.iter_mut().find(|m| m.id == id) {
             m.dragging = false;
             m.affordance = None;
@@ -543,6 +703,7 @@ impl MascotManager {
     /// Begins dragging `id` (pulls out of cage cleanly if caged).
     /// Returns `true` if the mascot was caged and pulled free by dragging.
     pub fn start_drag(&mut self, id: MascotId, cursor: Point) -> bool {
+        self.follow_cursor_mode = false;
         self.env.update_cursor(cursor);
         let was_caged = self
             .mascots
@@ -742,6 +903,53 @@ impl MascotManager {
                 continue;
             }
 
+            if self.follow_cursor_mode
+                && !self.mascots[idx].transient
+                && !self.mascots[idx].dragging
+            {
+                let clamped_cursor_x = self
+                    .env
+                    .cursor
+                    .pos
+                    .x
+                    .clamp(work_area.x + 32, work_area.right() - 32);
+                let dist_x = (clamped_cursor_x - self.mascots[idx].anchor.x).abs();
+                let cur_beh = self.mascots[idx].current_behavior.clone();
+                let on_floor = self.env.is_on_any_floor(self.mascots[idx].anchor);
+                let on_wall_or_ceil = self.env.is_on_any_wall(self.mascots[idx].anchor)
+                    || self.env.is_on_any_ceiling(self.mascots[idx].anchor);
+
+                if on_wall_or_ceil && cur_beh != "ChaseMouse" && cur_beh != "Fall" {
+                    let _ = self.set_behavior(id, "ChaseMouse");
+                    continue;
+                }
+                if on_floor {
+                    if dist_x > 84 && cur_beh != "ChaseMouse" {
+                        let _ = self.set_behavior(id, "ChaseMouse");
+                        continue;
+                    }
+                    if cur_beh == "SitAndFaceMouse" {
+                        self.mascots[idx].look_right =
+                            self.env.cursor.pos.x >= self.mascots[idx].anchor.x;
+                    }
+                }
+                if runner_finished {
+                    let next_name = if cur_beh == "ChaseMouse" {
+                        if dist_x > 84 {
+                            "ChaseMouse"
+                        } else {
+                            "SitAndFaceMouse"
+                        }
+                    } else if dist_x > 84 {
+                        "ChaseMouse"
+                    } else {
+                        "SitAndFaceMouse"
+                    };
+                    let _ = self.set_behavior(id, next_name);
+                    continue;
+                }
+            }
+
             if runner_finished {
                 let next_name = self.choose_next_behavior(idx, &affordances);
                 let _ = self.set_behavior(id, &next_name);
@@ -762,7 +970,11 @@ impl MascotManager {
                 continue;
             }
             if !req.transient && !self.policy.breeding {
-                continue;
+                if self.allow_next_breed_once {
+                    self.allow_next_breed_once = false;
+                } else {
+                    continue;
+                }
             }
             if let Ok(new_id) = self.spawn_mascot_internal(
                 req.anchor,
@@ -1083,10 +1295,8 @@ fn resolve_child_node(
                         random_fn: rng_fn,
                     };
                     if k == "Gap" {
-                        locals.insert(
-                            k.clone(),
-                            ExprValue::Number(eval_number(Some(v), &mut ctx, 0.0)),
-                        );
+                        let gap = eval_number(Some(v), &mut ctx, 0.0).clamp(-48.0, 48.0);
+                        locals.insert(k.clone(), ExprValue::Number(gap));
                     }
                 }
             }
@@ -2141,5 +2351,92 @@ mod tests {
         assert_eq!(scaled_pair.left.width, 256);
         assert_eq!(scaled_pair.left.height, 256);
         assert_eq!(scaled_pair.left.anchor, Point::new(128, 256));
+    }
+
+    #[test]
+    fn follow_cursor_mode_continuously_chases_moving_cursor() {
+        let mut mgr = load_manager(77);
+        let id = mgr
+            .spawn_mascot(Point::new(300, 1040), "StandUp", false)
+            .unwrap();
+        mgr.env_mut().update_cursor(Point::new(900, 900));
+
+        assert!(!mgr.is_following_cursor());
+        assert!(mgr.toggle_follow_cursor());
+        assert!(mgr.is_following_cursor());
+        assert_eq!(mgr.mascot(id).unwrap().current_behavior, "ChaseMouse");
+
+        for t in 0..160u64 {
+            mgr.tick(t * 40);
+        }
+        let x1 = mgr.mascot(id).unwrap().anchor.x;
+        assert!(
+            (x1 - 900).abs() <= 100,
+            "expected mascot to chase close to cursor x=900, got x={x1}"
+        );
+
+        // Moving the cursor far away should re-trigger ChaseMouse continuously
+        mgr.env_mut().update_cursor(Point::new(250, 900));
+        for t in 160..340u64 {
+            mgr.tick(t * 40);
+        }
+        let x2 = mgr.mascot(id).unwrap().anchor.x;
+        assert!(
+            (x2 - 250).abs() <= 100,
+            "expected mascot to keep following moved cursor x=250, got x={x2}"
+        );
+
+        assert!(!mgr.toggle_follow_cursor());
+        assert!(!mgr.is_following_cursor());
+    }
+
+    #[test]
+    fn trigger_behavior_for_test_prepares_surfaces_and_guards_internal_behaviors() {
+        let mut mgr = load_manager(88);
+        let mut policy = BehaviorPolicy {
+            breeding: false,
+            ..BehaviorPolicy::default()
+        };
+        mgr.set_policy(policy.clone());
+        let id = mgr
+            .spawn_mascot(Point::new(900, 1040), "StandUp", false)
+            .unwrap();
+
+        mgr.set_paused(true);
+        let eff_destroy = mgr
+            .trigger_behavior_for_test(id, "PlayGameDestroy")
+            .unwrap();
+        assert_eq!(eff_destroy, "PlayGame");
+        assert!(!mgr.is_paused());
+
+        let eff_drag = mgr.trigger_behavior_for_test(id, "Dragged").unwrap();
+        assert_eq!(eff_drag, "Thrown");
+        assert!(mgr.mascot(id).unwrap().anchor.y < 1040);
+
+        let eff_wall = mgr.trigger_behavior_for_test(id, "ClimbAlongWall").unwrap();
+        assert_eq!(eff_wall, "ClimbAlongWall");
+        assert!(mgr.env().is_on_any_wall(mgr.mascot(id).unwrap().anchor));
+
+        let eff_ceil = mgr
+            .trigger_behavior_for_test(id, "ClimbAlongCeiling")
+            .unwrap();
+        assert_eq!(eff_ceil, "ClimbAlongCeiling");
+        assert!(mgr.env().is_on_any_ceiling(mgr.mascot(id).unwrap().anchor));
+
+        // Testing Mysterious Shadow should allow one breed spawn even with breeding=false
+        policy.breeding = false;
+        mgr.set_policy(policy);
+        let eff_shadow = mgr
+            .trigger_behavior_for_test(id, "Mysterious Shadow")
+            .unwrap();
+        assert_eq!(eff_shadow, "Mysterious Shadow");
+        assert!(mgr.env().is_on_any_floor(mgr.mascot(id).unwrap().anchor));
+        for t in 0..160u64 {
+            mgr.tick(t * 40);
+        }
+        assert!(
+            mgr.mascots().iter().filter(|m| !m.transient).count() >= 2,
+            "manual test of Mysterious Shadow should spawn once even when breeding=false"
+        );
     }
 }

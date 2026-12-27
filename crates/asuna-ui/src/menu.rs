@@ -85,6 +85,27 @@ impl MenuModel {
     pub fn find_command(&self, target_id: u32) -> Option<UiCommand> {
         find_in_entries(&self.entries, target_id)
     }
+
+    /// Sets the checkmark state for every entry matching `target`.
+    pub fn set_command_checked(&mut self, target: &UiCommand, is_checked: bool) {
+        set_checked_in_entries(&mut self.entries, target, is_checked);
+    }
+}
+
+fn set_checked_in_entries(entries: &mut [MenuEntry], target: &UiCommand, is_checked: bool) {
+    for entry in entries {
+        match entry {
+            MenuEntry::Item {
+                command, checked, ..
+            } if command == target => {
+                *checked = Some(is_checked);
+            }
+            MenuEntry::Submenu { items, .. } => {
+                set_checked_in_entries(items, target, is_checked);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn find_in_entries(entries: &[MenuEntry], target_id: u32) -> Option<UiCommand> {
