@@ -15,7 +15,7 @@ use asuna_core::{
 use asuna_integrations::{
     build_geocoding_url, parse_geocoding_json, parse_installed_models, GeoLocation,
 };
-use asuna_win32::{is_run_on_startup_enabled, set_run_on_startup};
+use asuna_win32::{is_shimeji_startup_enabled, set_shimeji_run_on_startup};
 use eframe::egui::{
     self, Color32, ColorImage, Margin, RichText, Rounding, Stroke, TextureHandle, Vec2,
 };
@@ -108,8 +108,6 @@ enum SettingsTab {
     StatsAbout,
 }
 
-const STARTUP_VALUE_NAME: &str = "ShimejiRust";
-
 /// Launches the `eframe`/`egui` Studio window.
 pub fn run_studio(
     mode: StudioMode,
@@ -132,27 +130,29 @@ pub fn run_studio(
     .to_vec();
     let image_sets = ShimejiSettings::discover_image_sets(&base_dir);
     let languages = AiMessages::available_languages(&base_dir);
-    let run_on_startup = is_run_on_startup_enabled(STARTUP_VALUE_NAME);
+    let app_title = settings.display_app_title();
+    let run_on_startup = is_shimeji_startup_enabled(&app_title);
     let weather_city_query = ai_config.weather_city.clone();
-    let mascot_name = settings.active_mascot_name().to_string();
 
     let (title, initial_size) = match mode {
-        StudioMode::TrayPanel => (format!("{mascot_name} — Painel"), [330.0, 560.0]),
-        StudioMode::Settings | StudioMode::Stats => (
-            format!("{mascot_name} — Configurações Studio"),
-            [940.0, 680.0],
-        ),
+        StudioMode::TrayPanel => (format!("{app_title} — Painel"), [344.0, 590.0]),
+        StudioMode::Settings | StudioMode::Stats => {
+            (format!("{app_title} — Configurações"), [980.0, 700.0])
+        }
     };
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(initial_size)
         .with_min_inner_size(if mode == StudioMode::TrayPanel {
-            [300.0, 480.0]
+            [320.0, 500.0]
         } else {
-            [780.0, 560.0]
+            [820.0, 580.0]
         })
         .with_title(title.clone())
         .with_always_on_top();
+    if let Some(icon) = load_window_icon(&base_dir, &settings) {
+        viewport = viewport.with_icon(icon);
+    }
 
     let options = eframe::NativeOptions {
         viewport,
@@ -200,7 +200,10 @@ pub fn run_studio(
     eframe::run_native(
         &title,
         options,
-        Box::new(move |_cc| Ok(Box::new(app_state))),
+        Box::new(move |cc| {
+            configure_system_fonts(&cc.egui_ctx);
+            Ok(Box::new(app_state))
+        }),
     )
     .map_err(|e| format!("eframe error: {e}"))
 }
@@ -304,7 +307,7 @@ impl StudioApp {
         visuals.faint_bg_color = panel;
         visuals.override_text_color = Some(txt);
         visuals.selection.bg_fill = p3;
-        visuals.selection.stroke = Stroke::new(1.5, p1);
+        visuals.selection.stroke = Stroke::new(2.0, p1);
         visuals.window_rounding = cr;
 
         visuals.widgets.noninteractive.bg_fill = panel;
@@ -313,7 +316,7 @@ impl StudioApp {
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, txt);
 
         visuals.widgets.inactive.bg_fill = list_bg;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, s1);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.2, s1);
         visuals.widgets.inactive.rounding = widget_cr;
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, txt);
 
@@ -328,6 +331,33 @@ impl StudioApp {
         visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
 
         ctx.set_visuals(visuals);
+
+        let body_px = self.theme.font_size.max(14.0);
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+            style.spacing.button_padding = Vec2::new(14.0, 8.0);
+            style.spacing.interact_size = Vec2::new(56.0, 32.0);
+            style.spacing.slider_width = 250.0;
+            style.spacing.combo_width = 240.0;
+            style.spacing.text_edit_width = 320.0;
+            style.spacing.icon_width = 18.0;
+            style.spacing.icon_spacing = 8.0;
+            style
+                .text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(body_px));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(12.5));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.5));
+        });
     }
 
     fn poll_snapshot(&mut self) {
@@ -374,6 +404,12 @@ impl StudioApp {
         );
         match (r1, r2, r3, r4) {
             (Ok(()), Ok(()), Ok(()), Ok(())) => {
+                if self.run_on_startup {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let app_title = self.settings.display_app_title();
+                        let _ = set_shimeji_run_on_startup(&app_title, &exe, &self.base_dir, true);
+                    }
+                }
                 self.messages =
                     AiMessages::load_for_language(&self.base_dir, &self.settings.language);
                 self.send_command(StudioCommand::ReloadAll);
@@ -493,7 +529,7 @@ impl StudioApp {
                             }
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(self.settings.active_mascot_name())
+                                    RichText::new(self.settings.display_app_title())
                                         .size(18.0)
                                         .strong()
                                         .color(p1),
@@ -520,7 +556,7 @@ impl StudioApp {
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let bw = ui.available_width();
-                    let bh = 32.0;
+                    let bh = 36.0;
 
                     if full_btn(ui, bw, bh, "Chamar Shimeji", true, &self.theme) {
                         self.send_command(StudioCommand::SpawnAnother);
@@ -692,13 +728,13 @@ impl StudioApp {
 
         // Left Sidebar with Asuna Avatar & Navigation
         egui::SidePanel::left("studio_sidebar")
-            .exact_width(210.0)
+            .exact_width(224.0)
             .resizable(false)
             .frame(
                 egui::Frame::default()
                     .fill(side_bg)
                     .stroke(Stroke::new(1.0, border_c))
-                    .inner_margin(Margin::same(14.0)),
+                    .inner_margin(Margin::same(16.0)),
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
@@ -711,12 +747,12 @@ impl StudioApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(self.settings.active_mascot_name())
-                            .size(18.0)
+                        RichText::new(self.settings.display_app_title())
+                            .size(17.0)
                             .strong()
                             .color(p1),
                     );
-                    ui.label(RichText::new("Studio • Rust Edition").size(11.0));
+                    ui.label(RichText::new("Configurações • Rust").size(11.5));
                 });
 
                 ui.add_space(14.0);
@@ -768,6 +804,7 @@ impl StudioApp {
     }
 
     fn tab_general(&mut self, ui: &mut egui::Ui) {
+        let mut pending_toast: Option<String> = None;
         section_title(ui, "Configurações Gerais", &self.theme);
         card(ui, &self.theme, |ui| {
             ui.checkbox(
@@ -783,27 +820,52 @@ impl StudioApp {
                 .changed()
             {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = set_run_on_startup(STARTUP_VALUE_NAME, &exe, self.run_on_startup);
+                    let app_title = self.settings.display_app_title();
+                    match set_shimeji_run_on_startup(
+                        &app_title,
+                        &exe,
+                        &self.base_dir,
+                        self.run_on_startup,
+                    ) {
+                        Ok(()) => {
+                            let msg = if self.run_on_startup {
+                                format!("Inicialização automática ativada como \"{app_title}\".")
+                            } else {
+                                "Inicialização automática desativada.".to_string()
+                            };
+                            pending_toast = Some(msg);
+                        }
+                        Err(err) => {
+                            pending_toast =
+                                Some(format!("Falha ao configurar inicialização: {err}"));
+                        }
+                    }
                 }
             }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            form_grid(ui, "general_form_grid", |ui| {
                 ui.label("Nome exibido:");
-                ui.text_edit_singleline(&mut self.settings.shimeji_name_override);
-            });
-            ui.horizontal(|ui| {
+                styled_text_edit(
+                    ui,
+                    &mut self.settings.shimeji_name_override,
+                    "Ex: Asuna, Miku, Rem...",
+                    280.0,
+                );
+                ui.end_row();
+
                 ui.label("Idioma:");
                 egui::ComboBox::from_id_salt("lang_combo")
                     .selected_text(&self.settings.language)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         let langs = self.languages.clone();
                         for l in langs {
                             ui.selectable_value(&mut self.settings.language, l.clone(), l);
                         }
                     });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Conjunto de imagens (Shimeji):");
+                ui.end_row();
+
+                ui.label("Conjunto de imagens:");
                 let cur = self
                     .settings
                     .active_shimeji
@@ -812,6 +874,7 @@ impl StudioApp {
                     .unwrap_or_else(|| "Asuna".into());
                 egui::ComboBox::from_id_salt("imgset_combo")
                     .selected_text(&cur)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         let sets = self.image_sets.clone();
                         for s in sets {
@@ -820,29 +883,36 @@ impl StudioApp {
                             }
                         }
                     });
+                ui.end_row();
             });
         });
 
-        ui.add_space(12.0);
+        if let Some(msg) = pending_toast {
+            self.set_toast(msg);
+        }
+
+        ui.add_space(14.0);
         section_title(ui, "Aparência do Mascote (Aplicação ao Vivo)", &self.theme);
         card(ui, &self.theme, |ui| {
-            let mut op = self.settings.opacity as f32;
-            if ui
-                .add(
-                    egui::Slider::new(&mut op, 10.0..=100.0)
-                        .suffix("%")
-                        .text("Opacidade"),
-                )
-                .changed()
-            {
-                self.settings.opacity = op.round() as u8;
-            }
-            ui.add(
-                egui::Slider::new(&mut self.settings.scaling, 0.5..=4.0)
-                    .step_by(0.1)
-                    .suffix("x")
-                    .text("Escala"),
-            );
+            form_grid(ui, "appearance_grid", |ui| {
+                ui.label("Opacidade:");
+                let mut op = self.settings.opacity as f32;
+                if ui
+                    .add(egui::Slider::new(&mut op, 10.0..=100.0).suffix("%"))
+                    .changed()
+                {
+                    self.settings.opacity = op.round() as u8;
+                }
+                ui.end_row();
+
+                ui.label("Escala:");
+                ui.add(
+                    egui::Slider::new(&mut self.settings.scaling, 0.5..=4.0)
+                        .step_by(0.1)
+                        .suffix("x"),
+                );
+                ui.end_row();
+            });
             ui.add_space(6.0);
             ui.label(RichText::new("Filtro de redimensionamento:").strong());
             ui.horizontal(|ui| {
@@ -864,20 +934,31 @@ impl StudioApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         section_title(ui, "Modo Janela (Opcional)", &self.theme);
         card(ui, &self.theme, |ui| {
             ui.checkbox(
                 &mut self.settings.windowed_mode,
                 "Ativar modo janela (confinar Shimeji em uma área)",
             );
-            ui.horizontal(|ui| {
-                ui.label("Largura:");
-                ui.add(egui::DragValue::new(&mut self.settings.windowed_width).range(320..=3840));
-                ui.label("Altura:");
-                ui.add(egui::DragValue::new(&mut self.settings.windowed_height).range(240..=2160));
-                ui.label("Cor fundo (hex):");
-                ui.text_edit_singleline(&mut self.settings.windowed_bg_hex);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                num_field(
+                    ui,
+                    "Largura",
+                    egui::DragValue::new(&mut self.settings.windowed_width)
+                        .range(320..=3840)
+                        .suffix(" px"),
+                );
+                num_field(
+                    ui,
+                    "Altura",
+                    egui::DragValue::new(&mut self.settings.windowed_height)
+                        .range(240..=2160)
+                        .suffix(" px"),
+                );
+                ui.label("Cor fundo:");
+                styled_text_edit(ui, &mut self.settings.windowed_bg_hex, "#FFF9F2", 120.0);
             });
         });
     }
@@ -928,7 +1009,13 @@ impl StudioApp {
         card(ui, &theme_copy, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Buscar ação:");
-                ui.text_edit_singleline(&mut self.behavior_search);
+                let search_w = (ui.available_width() - 105.0).max(160.0);
+                styled_text_edit(
+                    ui,
+                    &mut self.behavior_search,
+                    "Ex: PlayGame, dormir, sombra...",
+                    search_w,
+                );
                 if ui.button("Limpar").clicked() {
                     self.behavior_search.clear();
                 }
@@ -939,7 +1026,7 @@ impl StudioApp {
             let names = self.behavior_names.clone();
 
             egui::ScrollArea::vertical()
-                .max_height(320.0)
+                .max_height(340.0)
                 .show(ui, |ui| {
                     for name in names {
                         let label = self.messages.get(&name, &name);
@@ -949,29 +1036,36 @@ impl StudioApp {
                         {
                             continue;
                         }
-                        ui.horizontal(|ui| {
-                            let mut enabled = !self.settings.disabled_behaviors.contains(&name);
-                            let display = if label != name {
-                                format!("{label}  ({name})")
-                            } else {
-                                name.clone()
-                            };
-                            if ui.checkbox(&mut enabled, display).changed() {
-                                if enabled {
-                                    self.settings.disabled_behaviors.remove(&name);
-                                } else {
-                                    self.settings.disabled_behaviors.insert(name.clone());
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Testar").clicked() {
-                                        test_behavior = Some(name.clone());
+                        egui::Frame::default()
+                            .fill(to_c32(theme_copy.secondary2))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let mut enabled =
+                                        !self.settings.disabled_behaviors.contains(&name);
+                                    let display = if label != name {
+                                        format!("{label}  ({name})")
+                                    } else {
+                                        name.clone()
+                                    };
+                                    if ui.checkbox(&mut enabled, display).changed() {
+                                        if enabled {
+                                            self.settings.disabled_behaviors.remove(&name);
+                                        } else {
+                                            self.settings.disabled_behaviors.insert(name.clone());
+                                        }
                                     }
-                                },
-                            );
-                        });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("Testar").clicked() {
+                                                test_behavior = Some(name.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
                     }
                 });
         });
@@ -995,7 +1089,13 @@ impl StudioApp {
                 "Lista de permissões: títulos que contêm qualquer termo abaixo viram chão/parede. Deixe vazio para aceitar todas as janelas não bloqueadas.",
             );
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.new_whitelist);
+                let w = (ui.available_width() - 120.0).max(200.0);
+                styled_text_edit(
+                    ui,
+                    &mut self.new_whitelist,
+                    "Ex: Chrome, VS Code, Discord...",
+                    w,
+                );
                 if ui.button("Adicionar").clicked() {
                     let t = self.new_whitelist.trim().to_string();
                     if !t.is_empty() && !self.settings.interactive_windows.contains(&t) {
@@ -1007,23 +1107,21 @@ impl StudioApp {
             ui.add_space(4.0);
             let mut remove_wl = None;
             for (i, item) in self.settings.interactive_windows.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("• {item}"));
-                    if ui.small_button("Remover").clicked() {
-                        remove_wl = Some(i);
-                    }
-                });
+                if chip_row(ui, item, &self.theme) {
+                    remove_wl = Some(i);
+                }
             }
             if let Some(i) = remove_wl {
                 self.settings.interactive_windows.remove(i);
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         card(ui, &self.theme, |ui| {
             ui.label("Lista de bloqueios (sempre ignoradas — tem prioridade sobre a whitelist):");
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.new_blacklist);
+                let w = (ui.available_width() - 120.0).max(200.0);
+                styled_text_edit(ui, &mut self.new_blacklist, "Ex: BongoCat, Overlay...", w);
                 if ui.button("Adicionar").clicked() {
                     let t = self.new_blacklist.trim().to_string();
                     if !t.is_empty() && !self.settings.interactive_windows_blacklist.contains(&t) {
@@ -1040,12 +1138,9 @@ impl StudioApp {
                 .iter()
                 .enumerate()
             {
-                ui.horizontal(|ui| {
-                    ui.label(format!("• {item}"));
-                    if ui.small_button("Remover").clicked() {
-                        remove_bl = Some(i);
-                    }
-                });
+                if chip_row(ui, item, &self.theme) {
+                    remove_bl = Some(i);
+                }
             }
             if let Some(i) = remove_bl {
                 self.settings.interactive_windows_blacklist.remove(i);
@@ -1064,59 +1159,92 @@ impl StudioApp {
         let mut do_reconnect_ollama = false;
         let installed_snapshot = self.installed_models.clone();
         card(ui, &theme_copy, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.ai_config.enabled, "Ativar cérebro IA (Ollama)");
-                if ui.small_button("Perfil: Ollama Local").clicked() {
+                if ui.button("Perfil: Ollama Local").clicked() {
                     self.ai_config.enabled = true;
                     self.ai_config.ollama_url = "http://127.0.0.1:11434".into();
                 }
-                if ui.small_button("Perfil: Clássico (sem IA)").clicked() {
+                if ui.button("Perfil: Clássico (sem IA)").clicked() {
                     self.ai_config.enabled = false;
                 }
             });
-            labeled_edit(ui, "URL do Ollama:", &mut self.ai_config.ollama_url);
-            ui.horizontal(|ui| {
-                ui.label("Modelo:");
-                if !installed_snapshot.is_empty() {
-                    egui::ComboBox::from_id_salt("ollama_model_combo")
-                        .selected_text(&self.ai_config.model)
-                        .show_ui(ui, |ui| {
-                            for m in &installed_snapshot {
-                                ui.selectable_value(&mut self.ai_config.model, m.clone(), m);
-                            }
-                        });
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ai_config.model)
-                        .desired_width(ui.available_width()),
+            ui.add_space(4.0);
+            form_grid(ui, "ollama_main_grid", |ui| {
+                ui.label("URL do Ollama:");
+                styled_text_edit(
+                    ui,
+                    &mut self.ai_config.ollama_url,
+                    "http://127.0.0.1:11434",
+                    380.0,
                 );
+                ui.end_row();
+
+                ui.label("Modelo:");
+                ui.horizontal(|ui| {
+                    if !installed_snapshot.is_empty() {
+                        egui::ComboBox::from_id_salt("ollama_model_combo")
+                            .selected_text("Escolher...")
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for m in &installed_snapshot {
+                                    ui.selectable_value(&mut self.ai_config.model, m.clone(), m);
+                                }
+                            });
+                    }
+                    let mw = if installed_snapshot.is_empty() {
+                        380.0
+                    } else {
+                        240.0
+                    };
+                    styled_text_edit(ui, &mut self.ai_config.model, "qwen2.5:0.5b", mw);
+                });
+                ui.end_row();
+
+                ui.label("Keep-Alive:");
+                styled_text_edit(ui, &mut self.ai_config.keep_alive, "5m", 160.0);
+                ui.end_row();
             });
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(
                     "Personalidade / System Prompt (opcional — use {name} para o nome do mascote):",
                 )
-                .small(),
+                .strong(),
             );
-            ui.add(
-                egui::TextEdit::multiline(&mut self.ai_config.system_prompt)
-                    .desired_rows(3)
-                    .desired_width(ui.available_width()),
+            styled_multiline(
+                ui,
+                &mut self.ai_config.system_prompt,
+                "Deixe vazio para usar a personalidade padrão localizada...",
+                4,
             );
-            labeled_edit(ui, "Keep-Alive:", &mut self.ai_config.keep_alive);
-            ui.horizontal(|ui| {
-                ui.label("num_ctx:");
-                ui.add(egui::DragValue::new(&mut self.ai_config.num_ctx).range(128..=4096));
-                ui.label("num_predict:");
-                ui.add(egui::DragValue::new(&mut self.ai_config.num_predict).range(16..=256));
-                ui.label("threads:");
-                ui.add(egui::DragValue::new(&mut self.ai_config.num_thread).range(1..=8));
-                ui.label("timeout (s):");
-                ui.add(
-                    egui::DragValue::new(&mut self.ai_config.startup_timeout_seconds).range(2..=30),
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                num_field(
+                    ui,
+                    "num_ctx",
+                    egui::DragValue::new(&mut self.ai_config.num_ctx).range(128..=4096),
+                );
+                num_field(
+                    ui,
+                    "num_predict",
+                    egui::DragValue::new(&mut self.ai_config.num_predict).range(16..=256),
+                );
+                num_field(
+                    ui,
+                    "threads",
+                    egui::DragValue::new(&mut self.ai_config.num_thread).range(1..=8),
+                );
+                num_field(
+                    ui,
+                    "timeout",
+                    egui::DragValue::new(&mut self.ai_config.startup_timeout_seconds)
+                        .range(2..=30)
+                        .suffix(" s"),
                 );
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Detectar modelos / Testar Ollama").clicked() {
                     do_test_ollama = true;
                 }
@@ -1135,34 +1263,49 @@ impl StudioApp {
             self.send_command(StudioCommand::ReconnectOllama);
         }
 
-        ui.add_space(10.0);
+        ui.add_space(14.0);
         section_title(ui, "Monitoramento & Balões", &self.theme);
         card(ui, &self.theme, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Intervalo (s):");
-                ui.add(
+            ui.horizontal_wrapped(|ui| {
+                num_field(
+                    ui,
+                    "Intervalo",
                     egui::DragValue::new(&mut self.ai_config.monitor_interval_seconds)
-                        .range(2..=60),
+                        .range(2..=60)
+                        .suffix(" s"),
                 );
-                ui.label("Marco (min):");
-                ui.add(egui::DragValue::new(&mut self.ai_config.milestone_minutes).range(1..=240));
-                ui.label("Duração balão (s):");
-                ui.add(
-                    egui::DragValue::new(&mut self.ai_config.bubble_duration_seconds).range(3..=20),
+                num_field(
+                    ui,
+                    "Marco pausa",
+                    egui::DragValue::new(&mut self.ai_config.milestone_minutes)
+                        .range(1..=240)
+                        .suffix(" min"),
                 );
-            });
-            ui.horizontal(|ui| {
-                ui.label("Cooldown IA (s):");
-                ui.add(egui::DragValue::new(&mut self.ai_config.cooldown_seconds).range(10..=3600));
-                ui.label("Cooldown app novo (s):");
-                ui.add(
+                num_field(
+                    ui,
+                    "Duração balão",
+                    egui::DragValue::new(&mut self.ai_config.bubble_duration_seconds)
+                        .range(3..=20)
+                        .suffix(" s"),
+                );
+                num_field(
+                    ui,
+                    "Cooldown IA",
+                    egui::DragValue::new(&mut self.ai_config.cooldown_seconds)
+                        .range(10..=3600)
+                        .suffix(" s"),
+                );
+                num_field(
+                    ui,
+                    "App novo",
                     egui::DragValue::new(&mut self.ai_config.new_app_cooldown_seconds)
-                        .range(5..=600),
+                        .range(5..=600)
+                        .suffix(" s"),
                 );
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(14.0);
         section_title(
             ui,
             "Integrações (LoL, Mídia, Webhook, Clima, Humor & Cursor)",
@@ -1178,38 +1321,50 @@ impl StudioApp {
                 "League of Legends (Live Client API)",
             );
             labeled_edit(ui, "LoL URL:", &mut self.ai_config.lol_url);
-            ui.horizontal(|ui| {
-                ui.label("Poll (s):");
-                ui.add(
+            ui.horizontal_wrapped(|ui| {
+                num_field(
+                    ui,
+                    "Poll LoL",
                     egui::DragValue::new(&mut self.ai_config.lol_poll_interval_seconds)
-                        .range(5..=120),
+                        .range(5..=120)
+                        .suffix(" s"),
                 );
-                ui.label("Cooldown (s):");
-                ui.add(
-                    egui::DragValue::new(&mut self.ai_config.lol_cooldown_seconds).range(15..=600),
+                num_field(
+                    ui,
+                    "Cooldown LoL",
+                    egui::DragValue::new(&mut self.ai_config.lol_cooldown_seconds)
+                        .range(15..=600)
+                        .suffix(" s"),
                 );
             });
             ui.separator();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.ai_config.media_enabled, "Mídia (SMTC)");
-                ui.label("Poll (s):");
-                ui.add(
+                num_field(
+                    ui,
+                    "Poll mídia",
                     egui::DragValue::new(&mut self.ai_config.media_poll_interval_seconds)
-                        .range(5..=120),
+                        .range(5..=120)
+                        .suffix(" s"),
                 );
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(
                     &mut self.ai_config.webhook_enabled,
                     "Webhook local (127.0.0.1)",
                 );
-                ui.label("Porta:");
-                ui.add(egui::DragValue::new(&mut self.ai_config.webhook_port).range(0..=65535));
-                ui.label("Cooldown (s):");
-                ui.add(
+                num_field(
+                    ui,
+                    "Porta",
+                    egui::DragValue::new(&mut self.ai_config.webhook_port).range(0..=65535),
+                );
+                num_field(
+                    ui,
+                    "Cooldown",
                     egui::DragValue::new(&mut self.ai_config.webhook_cooldown_seconds)
-                        .range(0..=300),
+                        .range(0..=300)
+                        .suffix(" s"),
                 );
             });
             ui.separator();
@@ -1218,10 +1373,13 @@ impl StudioApp {
                 &mut self.ai_config.weather_enabled,
                 "Clima real (Open-Meteo)",
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Cidade:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.weather_city_query).desired_width(180.0),
+                styled_text_edit(
+                    ui,
+                    &mut self.weather_city_query,
+                    "Ex: São Paulo, Goiânia, Lisboa...",
+                    280.0,
                 );
                 if ui.button("Buscar cidade").clicked() {
                     do_city_search = true;
@@ -1233,7 +1391,7 @@ impl StudioApp {
             if !city_hits.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     for loc in &city_hits {
-                        if ui.small_button(loc.display_label()).clicked() {
+                        if ui.button(loc.display_label()).clicked() {
                             self.ai_config.weather_city = loc.display_label();
                             self.ai_config.weather_latitude = loc.latitude;
                             self.ai_config.weather_longitude = loc.longitude;
@@ -1244,20 +1402,28 @@ impl StudioApp {
                     }
                 });
             }
-            ui.horizontal(|ui| {
-                ui.label("Latitude:");
-                ui.add(egui::DragValue::new(&mut self.ai_config.weather_latitude).speed(0.01));
-                ui.label("Longitude:");
-                ui.add(egui::DragValue::new(&mut self.ai_config.weather_longitude).speed(0.01));
-                ui.label("Poll (min):");
-                ui.add(
+            ui.horizontal_wrapped(|ui| {
+                num_field(
+                    ui,
+                    "Latitude",
+                    egui::DragValue::new(&mut self.ai_config.weather_latitude).speed(0.01),
+                );
+                num_field(
+                    ui,
+                    "Longitude",
+                    egui::DragValue::new(&mut self.ai_config.weather_longitude).speed(0.01),
+                );
+                num_field(
+                    ui,
+                    "Poll clima",
                     egui::DragValue::new(&mut self.ai_config.weather_poll_interval_minutes)
-                        .range(5..=1440),
+                        .range(5..=1440)
+                        .suffix(" min"),
                 );
             });
             ui.separator();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.ai_config.mood_schedule_enabled, "Agenda de humor");
                 ui.checkbox(
                     &mut self.ai_config.window_nudge_enabled,
@@ -1268,30 +1434,48 @@ impl StudioApp {
                     "Interação com cursor",
                 );
             });
-            ui.horizontal(|ui| {
-                ui.label("Cooldown cursor (s):");
-                ui.add(
-                    egui::DragValue::new(&mut self.ai_config.cursor_cooldown_seconds)
-                        .range(3..=300),
-                );
-            });
+            num_field(
+                ui,
+                "Cooldown cursor",
+                egui::DragValue::new(&mut self.ai_config.cursor_cooldown_seconds)
+                    .range(3..=300)
+                    .suffix(" s"),
+            );
             ui.separator();
-            labeled_edit(ui, "eat.sprites_dir:", &mut self.ai_config.eat_sprites_dir);
-            labeled_edit(
-                ui,
-                "cage.sprites_sheet:",
-                &mut self.ai_config.cage_sprites_sheet,
-            );
-            labeled_edit(
-                ui,
-                "mood.schedule.file:",
-                &mut self.ai_config.mood_schedule_file,
-            );
-            labeled_edit(
-                ui,
-                "sticky.note.file:",
-                &mut self.ai_config.sticky_note_file,
-            );
+            form_grid(ui, "paths_grid", |ui| {
+                ui.label("eat.sprites_dir:");
+                styled_text_edit(
+                    ui,
+                    &mut self.ai_config.eat_sprites_dir,
+                    "img/Asuna/eat",
+                    360.0,
+                );
+                ui.end_row();
+                ui.label("cage.sprites_sheet:");
+                styled_text_edit(
+                    ui,
+                    &mut self.ai_config.cage_sprites_sheet,
+                    "img/Asuna/cage_sheet.png",
+                    360.0,
+                );
+                ui.end_row();
+                ui.label("mood.schedule.file:");
+                styled_text_edit(
+                    ui,
+                    &mut self.ai_config.mood_schedule_file,
+                    "conf/mood_schedule.json",
+                    360.0,
+                );
+                ui.end_row();
+                ui.label("sticky.note.file:");
+                styled_text_edit(
+                    ui,
+                    &mut self.ai_config.sticky_note_file,
+                    "conf/sticky_note.json",
+                    360.0,
+                );
+                ui.end_row();
+            });
         });
         if do_city_search {
             self.trigger_city_search();
@@ -1316,48 +1500,40 @@ impl StudioApp {
             for (idx, block) in self.mood_blocks.iter_mut().enumerate() {
                 egui::Frame::default()
                     .fill(to_c32(theme_copy.secondary2))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::same(10.0))
+                    .stroke(Stroke::new(1.0, to_c32(theme_copy.secondary1)))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Bloco:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut block.name).desired_width(150.0),
-                            );
-                            ui.label("De:");
+                            styled_text_edit(ui, &mut block.name, "NOME_DO_HUMOR", 190.0);
                             let mut sh = block.start_hour as i32;
-                            if ui
-                                .add(egui::DragValue::new(&mut sh).range(0..=23).suffix("h"))
-                                .changed()
-                            {
+                            if num_field(
+                                ui,
+                                "De",
+                                egui::DragValue::new(&mut sh).range(0..=23).suffix("h"),
+                            ) {
                                 block.start_hour = sh as u8;
                             }
-                            ui.label("Até:");
                             let mut eh = block.end_hour as i32;
-                            if ui
-                                .add(egui::DragValue::new(&mut eh).range(0..=23).suffix("h"))
-                                .changed()
-                            {
+                            if num_field(
+                                ui,
+                                "Até",
+                                egui::DragValue::new(&mut eh).range(0..=23).suffix("h"),
+                            ) {
                                 block.end_hour = eh as u8;
                             }
                             ui.label("Anim:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut block.default_animation)
-                                    .desired_width(110.0),
-                            );
-                            if ui.small_button("Remover").clicked() {
+                            styled_text_edit(ui, &mut block.default_animation, "WAVE", 130.0);
+                            if ui.button("Remover").clicked() {
                                 remove_idx = Some(idx);
                             }
                         });
                         labeled_edit(ui, "Tom IA:", &mut block.ollama_tone_hint);
                         let mut joined = block.fallback_messages.join("\n");
-                        ui.label(RichText::new("Frases offline (1 por linha):").small());
-                        if ui
-                            .add(
-                                egui::TextEdit::multiline(&mut joined)
-                                    .desired_rows(2)
-                                    .desired_width(ui.available_width()),
-                            )
+                        ui.label(RichText::new("Frases offline (1 por linha):").strong());
+                        if styled_multiline(ui, &mut joined, "Digite uma frase por linha...", 2)
                             .changed()
                         {
                             block.fallback_messages = joined
@@ -1638,9 +1814,12 @@ impl StudioApp {
         section_title(ui, "Sobre", &self.theme);
         card(ui, &self.theme, |ui| {
             ui.label(
-                RichText::new("Shimeji-Asuna — Rust Edition")
-                    .strong()
-                    .color(to_c32(self.theme.primary1)),
+                RichText::new(format!(
+                    "{} — Rust Edition",
+                    self.settings.display_app_title()
+                ))
+                .strong()
+                .color(to_c32(self.theme.primary1)),
             );
             ui.label("Reescrita nativa em Rust com Win32 Layered Windows, tiny-skia, egui, WinRT SMTC e Ollama local.");
             ui.label(format!("Diretório base: {}", self.base_dir.display()));
@@ -1652,6 +1831,12 @@ impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_avatar(ctx);
         self.apply_theme_visuals(ctx);
+        let app_title = self.settings.display_app_title();
+        let wanted_title = match self.mode {
+            StudioMode::TrayPanel => format!("{app_title} — Painel"),
+            StudioMode::Settings | StudioMode::Stats => format!("{app_title} — Configurações"),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(wanted_title));
         self.poll_snapshot();
         self.poll_ollama_test();
 
@@ -1664,6 +1849,53 @@ impl eframe::App for StudioApp {
     }
 }
 
+fn load_window_icon(
+    base_dir: &Path,
+    settings: &ShimejiSettings,
+) -> Option<std::sync::Arc<egui::IconData>> {
+    let dir = settings.active_mascot_dir(base_dir);
+    let candidates = [
+        dir.join("icon.png"),
+        dir.join("shime1.png"),
+        base_dir.join("img/icon.png"),
+    ];
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(img) = image::open(&path) {
+                let rgba = img.to_rgba8();
+                let resized =
+                    image::imageops::resize(&rgba, 64, 64, image::imageops::FilterType::Lanczos3);
+                return Some(std::sync::Arc::new(egui::IconData {
+                    width: resized.width(),
+                    height: resized.height(),
+                    rgba: resized.into_raw(),
+                }));
+            }
+        }
+    }
+    None
+}
+
+fn configure_system_fonts(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("system_ui".into(), egui::FontData::from_owned(bytes).into());
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "system_ui".into());
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
 fn to_c32(c: RgbaColor) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
@@ -1671,7 +1903,7 @@ fn to_c32(c: RgbaColor) -> Color32 {
 fn section_title(ui: &mut egui::Ui, title: &str, theme: &ThemeConfig) {
     ui.label(
         RichText::new(title)
-            .size(15.5)
+            .size(17.0)
             .strong()
             .color(to_c32(theme.primary1)),
     );
@@ -1682,8 +1914,8 @@ fn card(ui: &mut egui::Ui, theme: &ThemeConfig, add: impl FnOnce(&mut egui::Ui))
     egui::Frame::default()
         .fill(to_c32(theme.list_bg))
         .stroke(Stroke::new(1.0, to_c32(theme.secondary1)))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::same(12.0))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::same(16.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -1693,13 +1925,14 @@ fn card(ui: &mut egui::Ui, theme: &ThemeConfig, add: impl FnOnce(&mut egui::Ui))
 fn stat_box(ui: &mut egui::Ui, label: &str, value: &str, theme: &ThemeConfig) {
     egui::Frame::default()
         .fill(to_c32(theme.secondary2))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::same(8.0))
+        .stroke(Stroke::new(1.0, to_c32(theme.secondary1)))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(12.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(11.0));
+            ui.label(RichText::new(label).size(12.0));
             ui.label(
                 RichText::new(value)
-                    .size(18.0)
+                    .size(20.0)
                     .strong()
                     .color(to_c32(theme.primary1)),
             );
@@ -1728,10 +1961,79 @@ fn full_btn(
     clicked
 }
 
+fn form_grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([16.0, 10.0])
+        .min_col_width(185.0)
+        .show(ui, add);
+}
+
+fn styled_text_edit(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    ui.add_sized(
+        [width.max(120.0), 32.0],
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .margin(Margin::symmetric(10.0, 7.0)),
+    )
+}
+
+fn styled_multiline(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    rows: usize,
+) -> egui::Response {
+    ui.add(
+        egui::TextEdit::multiline(value)
+            .hint_text(hint)
+            .margin(Margin::symmetric(10.0, 8.0))
+            .desired_rows(rows)
+            .desired_width(ui.available_width()),
+    )
+}
+
+fn num_field(ui: &mut egui::Ui, label: &str, widget: egui::DragValue<'_>) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui.add_sized([96.0, 30.0], widget).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn chip_row(ui: &mut egui::Ui, text: &str, theme: &ThemeConfig) -> bool {
+    let mut remove = false;
+    egui::Frame::default()
+        .fill(to_c32(theme.secondary2))
+        .stroke(Stroke::new(1.0, to_c32(theme.secondary1)))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 6.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Remover").clicked() {
+                        remove = true;
+                    }
+                });
+            });
+        });
+    remove
+}
+
 fn labeled_edit(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
+        let w = ui.available_width().max(180.0);
+        styled_text_edit(ui, value, "", w);
     });
 }
 
@@ -1745,8 +2047,9 @@ fn color_row(ui: &mut egui::Ui, label: &str, color: &mut RgbaColor) -> bool {
             color.b = rgb[2];
             changed = true;
         }
-        ui.label(format!("{label} ({})", color.to_hex_rgb()));
+        ui.label(format!("{label}  ({})", color.to_hex_rgb()));
     });
+    ui.add_space(2.0);
     changed
 }
 

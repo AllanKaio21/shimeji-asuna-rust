@@ -99,6 +99,10 @@ impl HostState {
         }
         ui.set_theme(self.theme.clone());
         ui.set_opacity_percent(self.settings.opacity);
+        ui.update_tray(
+            &self.settings.resolve_icon_path(&self.base_dir),
+            &self.settings.display_app_title(),
+        );
         bridge.reload_config(
             Arc::clone(&self.config),
             Arc::clone(&self.messages),
@@ -165,7 +169,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     let _ = mgr.spawn_mascot(start_pos, "Fall", false);
 
     let icon_path = settings.resolve_icon_path(base_dir);
-    let tray_title = format!("{} (Rust)", settings.active_mascot_name());
+    let tray_title = settings.display_app_title();
     let mut ui =
         match DesktopUiHost::new_with_title(&icon_path, &tray_title, config.bubble_duration_ms()) {
             Ok(mut h) => {

@@ -46,7 +46,7 @@ pub struct DesktopUiHost {
 impl DesktopUiHost {
     /// Initializes OLE, system tray icon, and hidden speech bubble / sticky note windows.
     pub fn new(icon_path: &Path, bubble_duration_ms: u64) -> Result<Self, UiError> {
-        Self::new_with_title(icon_path, "Shimeji (Rust)", bubble_duration_ms)
+        Self::new_with_title(icon_path, "Shimeji", bubble_duration_ms)
     }
 
     /// Initializes the UI host with a custom tray tooltip / persona name.
@@ -90,6 +90,13 @@ impl DesktopUiHost {
     pub fn set_opacity_percent(&mut self, percent: u8) {
         let clamped = percent.clamp(10, 100);
         self.opacity_alpha = ((clamped as f32 / 100.0) * 255.0).round() as u8;
+    }
+
+    /// Updates the system tray icon and tooltip text live.
+    pub fn update_tray(&mut self, icon_path: &Path, tooltip: &str) {
+        if let Some(ref mut tray) = self.tray {
+            tray.update(icon_path, tooltip);
+        }
     }
 
     /// Pumps pending Win32 messages, drains queued UI commands, and checks overlay expiration.

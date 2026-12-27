@@ -70,6 +70,19 @@ pub fn enable_dpi_awareness() {
 #[cfg(not(windows))]
 pub fn enable_dpi_awareness() {}
 
+/// Attaches the process to its parent console (when compiled with `windows_subsystem = "windows"`).
+///
+/// Safe to call even when launched without a parent console (GUI / Explorer / Windows startup).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+#[cfg(not(windows))]
+pub fn attach_parent_console() {}
+
 /// Convenience helper returning the active foreground window title.
 pub fn read_active_window_title() -> String {
     WindowsNativeWindowApi::new().read_active_window_title()

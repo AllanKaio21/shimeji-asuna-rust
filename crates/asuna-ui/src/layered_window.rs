@@ -35,11 +35,11 @@ mod imp {
     use windows::Win32::UI::Shell::{DragFinish, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-        LoadCursorW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
-        SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DROPFILES, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        LoadCursorW, LoadIconW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+        SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DROPFILES,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     static CLASS_ONCE: Once = Once::new();
@@ -56,10 +56,14 @@ mod imp {
             let class_w: Vec<u16> = CLASS_NAME.encode_utf16().collect();
             let hinst: HMODULE = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
             let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+            let icon = unsafe { LoadIconW(hinst, PCWSTR(1 as *const u16)) }
+                .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
+                .unwrap_or_default();
             let wc = WNDCLASSW {
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(layered_wnd_proc),
                 hInstance: hinst.into(),
+                hIcon: icon,
                 hCursor: cursor,
                 lpszClassName: PCWSTR(class_w.as_ptr()),
                 ..Default::default()
@@ -186,7 +190,7 @@ mod imp {
         ) -> Result<Self, UiError> {
             ensure_class_registered();
             let class_w: Vec<u16> = CLASS_NAME.encode_utf16().collect();
-            let title_w: Vec<u16> = "Asuna\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "Shimeji\0".encode_utf16().collect();
             let hinst: HMODULE = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
 
             let hwnd = unsafe {

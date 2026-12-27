@@ -13,11 +13,11 @@ pub fn prompt_sticky_note(title: &str, prompt: &str, initial_text: &str) -> Opti
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, RegisterClassW,
-        SendMessageW, SetWindowLongPtrW, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-        ES_AUTOHSCROLL, GWLP_USERDATA, MSG, SM_CXSCREEN, SM_CYSCREEN, WM_CLOSE, WM_COMMAND,
-        WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED,
-        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadIconW,
+        RegisterClassW, SendMessageW, SetWindowLongPtrW, TranslateMessage, BS_DEFPUSHBUTTON,
+        BS_PUSHBUTTON, ES_AUTOHSCROLL, GWLP_USERDATA, IDI_APPLICATION, MSG, SM_CXSCREEN,
+        SM_CYSCREEN, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+        WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     const CLASS: &str = "AsunaNoteDialogClass\0";
@@ -83,9 +83,13 @@ pub fn prompt_sticky_note(title: &str, prompt: &str, initial_text: &str) -> Opti
     ONCE.call_once(|| {
         let class_w = to_wide(CLASS.trim_end_matches('\0'));
         let hinst: HMODULE = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let icon = unsafe { LoadIconW(hinst, PCWSTR(1 as *const u16)) }
+            .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
+            .unwrap_or_default();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(dlg_proc),
             hInstance: hinst.into(),
+            hIcon: icon,
             lpszClassName: PCWSTR(class_w.as_ptr()),
             ..Default::default()
         };

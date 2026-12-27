@@ -372,6 +372,18 @@ impl ShimejiSettings {
         "Shimeji"
     }
 
+    /// Returns the application display title (`"Shimeji"` or `"Shimeji <Name>"`, e.g. `"Shimeji Asuna"`).
+    pub fn display_app_title(&self) -> String {
+        let name = self.active_mascot_name().trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("shimeji") {
+            "Shimeji".to_string()
+        } else if name.to_ascii_lowercase().starts_with("shimeji ") {
+            name.to_string()
+        } else {
+            format!("Shimeji {name}")
+        }
+    }
+
     /// Resolves the directory containing the active mascot's `conf/actions.xml` and sprites.
     pub fn active_mascot_dir(&self, base_dir: &Path) -> PathBuf {
         if let Some(first) = self.active_shimeji.first().map(|s| s.trim()) {
@@ -554,5 +566,39 @@ mod tests {
         assert_eq!(s.active_mascot_name(), "Hatsune Miku");
         assert_eq!(s.active_mascot_dir(dir.path()), dir.path().join("img/Miku"));
         assert_eq!(s.resolve_icon_path(dir.path()), custom_ico);
+    }
+
+    #[test]
+    fn formats_display_app_title_for_variants() {
+        let asuna = ShimejiSettings {
+            shimeji_name_override: "Asuna".into(),
+            ..ShimejiSettings::default()
+        };
+        assert_eq!(asuna.display_app_title(), "Shimeji Asuna");
+
+        let miku = ShimejiSettings {
+            shimeji_name_override: "Miku".into(),
+            ..ShimejiSettings::default()
+        };
+        assert_eq!(miku.display_app_title(), "Shimeji Miku");
+
+        let plain = ShimejiSettings {
+            shimeji_name_override: "Shimeji".into(),
+            ..ShimejiSettings::default()
+        };
+        assert_eq!(plain.display_app_title(), "Shimeji");
+
+        let prefixed = ShimejiSettings {
+            shimeji_name_override: "Shimeji Asuna".into(),
+            ..ShimejiSettings::default()
+        };
+        assert_eq!(prefixed.display_app_title(), "Shimeji Asuna");
+
+        let empty = ShimejiSettings {
+            shimeji_name_override: "   ".into(),
+            active_shimeji: Vec::new(),
+            ..ShimejiSettings::default()
+        };
+        assert_eq!(empty.display_app_title(), "Shimeji");
     }
 }

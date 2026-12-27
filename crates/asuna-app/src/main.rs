@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Shimeji-Asuna (Rust) desktop mascot binary and CLI diagnostic tool.
 
 mod bridge;
@@ -15,17 +17,38 @@ use asuna_core::{
 use asuna_engine::{load_sprite_sheet_grid, MascotConfig};
 use asuna_integrations::{LolGameStateTracker, OllamaManager};
 use asuna_win32::{
-    classify, normalize_app_name, MediaSessionProvider, NativeWindowApi, PointerProvider,
-    WindowsNativeWindowApi, WindowsPointerProvider, WindowsSmtcMediaProvider,
+    attach_parent_console, classify, normalize_app_name, MediaSessionProvider, NativeWindowApi,
+    PointerProvider, WindowsNativeWindowApi, WindowsPointerProvider, WindowsSmtcMediaProvider,
 };
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let is_cli_command = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+                | "--check-config"
+                | "--test-ai"
+                | "--test-media"
+                | "--headless-smoke"
+                | "--validate-all"
+        )
+    });
+    if is_cli_command {
+        attach_parent_console();
+    }
+
     init_tracing();
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    let base_dir = resolve_base_dir(&args);
+    let _ = env::set_current_dir(&base_dir);
+
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("asuna-app {}", env!("CARGO_PKG_VERSION"));
+        println!("shimeji {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
@@ -35,30 +58,27 @@ fn main() -> ExitCode {
     }
 
     if args.iter().any(|a| a == "--check-config") {
-        return run_check_config();
+        return run_check_config(&base_dir);
     }
 
     if args.iter().any(|a| a == "--test-ai") {
-        return run_test_ai();
+        return run_test_ai(&base_dir);
     }
 
     if args.iter().any(|a| a == "--test-media") {
-        return run_test_media();
+        return run_test_media(&base_dir);
     }
 
     if args.iter().any(|a| a == "--headless-smoke") {
-        return runtime::run_headless_smoke(Path::new("."));
+        return runtime::run_headless_smoke(&base_dir);
     }
 
     if args.iter().any(|a| a == "--validate-all") {
-        return runtime::run_validate_all(Path::new("."));
+        return runtime::run_validate_all(&base_dir);
     }
 
     if let Some(mode) = parse_studio_mode(&args) {
         let control_port = arg_value(&args, "--control-port").and_then(|s| s.parse::<u16>().ok());
-        let base_dir = arg_value(&args, "--base-dir")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
         let settings = asuna_core::ShimejiSettings::load_from_path(
             &base_dir.join(asuna_core::DEFAULT_SETTINGS_PATH),
         );
@@ -75,7 +95,38 @@ fn main() -> ExitCode {
         };
     }
 
-    runtime::run_desktop_app(Path::new("."))
+    runtime::run_desktop_app(&base_dir)
+}
+
+fn resolve_base_dir(args: &[String]) -> PathBuf {
+    if let Some(explicit) = arg_value(args, "--base-dir") {
+        let p = PathBuf::from(explicit);
+        if p.is_dir() {
+            return p;
+        }
+    }
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if cwd.join("img").is_dir() && cwd.join("conf").is_dir() {
+        return cwd;
+    }
+
+    if let Ok(exe) = env::current_exe() {
+        let mut cursor = exe.parent();
+        for _ in 0..4 {
+            let Some(dir) = cursor else {
+                break;
+            };
+            if dir.join("img").is_dir()
+                && (dir.join("conf").is_dir() || dir.join("asuna.ico").is_file())
+            {
+                return dir.to_path_buf();
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    PathBuf::from(".")
 }
 
 fn parse_studio_mode(args: &[String]) -> Option<asuna_ui::StudioMode> {
@@ -99,16 +150,17 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 
 fn print_usage() {
     println!(
-        "Shimeji-Asuna (Rust) v{}\n\
-         Uso: asuna-app [OPÇÃO]\n\
+        "Shimeji (Rust) v{}\n\
+         Uso: shimeji [OPÇÃO]\n\
          \n\
          Sem opções: inicia o mascote desktop nativo no Windows.\n\
          \n\
          Opções:\n\
          \t--gui             Inicia o mascote desktop (padrão)\n\
          \t--settings        Abre o Studio de Configurações, Tema & Comportamentos\n\
-         \t--panel           Abre o Painel Rápido da bandeja (estilo Asuna)\n\
+         \t--panel           Abre o Painel Rápido da bandeja\n\
          \t--stats           Abre a aba de Estatísticas e Sobre\n\
+         \t--base-dir PATH   Define o diretório base contendo conf/ e img/\n\
          \t--check-config    Valida config, i18n, XML, sprites e Win32\n\
          \t--test-ai         Executa avaliação LoL simulada + teste ao vivo no Ollama\n\
          \t--test-media      Consulta a mídia atual via WinRT SMTC nativo\n\
@@ -128,23 +180,28 @@ fn init_tracing() {
         .try_init();
 }
 
-fn run_check_config() -> ExitCode {
-    let base_dir = Path::new(".");
-    let config = AiConfig::load_default();
+fn run_check_config(base_dir: &Path) -> ExitCode {
+    let config = AiConfig::load_from_path(&base_dir.join(asuna_core::DEFAULT_CONFIG_PATH));
     let messages = AiMessages::load_from_base_dir(base_dir);
     let mood = MoodSchedule::load(
-        PathBuf::from(&config.mood_schedule_file),
+        base_dir.join(&config.mood_schedule_file),
         config.mood_schedule_enabled,
         &messages,
     );
-    let sticky = StickyNoteStore::new(PathBuf::from(&config.sticky_note_file));
-    let guard = TrashSafetyGuard::for_current_dir();
+    let sticky = StickyNoteStore::new(base_dir.join(&config.sticky_note_file));
+    let guard = TrashSafetyGuard::new(base_dir);
     let sample_reply =
         parse_action_and_text(Some("WAVE|Olá! Core em Rust funcionando!"), &messages);
     let root_check = guard.check(guard.shimeji_root(), &messages);
     let sample_weather = WeatherCondition::classify(0, 24.0);
 
-    println!("=== Diagnóstico de Configuração — Shimeji-Asuna (Rust) ===");
+    let settings = asuna_core::ShimejiSettings::load_from_path(
+        &base_dir.join(asuna_core::DEFAULT_SETTINGS_PATH),
+    );
+    println!(
+        "=== Diagnóstico de Configuração — {} ===",
+        settings.display_app_title()
+    );
     println!(
         "Config AI     : enabled={}, model={}, url={}",
         config.enabled, config.model, config.ollama_url
@@ -206,13 +263,11 @@ fn run_check_config() -> ExitCode {
     let pointer = WindowsPointerProvider::new().get_pointer_location();
     println!("Pointer pos   : {:?}", pointer);
 
-    let settings = asuna_core::ShimejiSettings::load_from_path(
-        &base_dir.join(asuna_core::DEFAULT_SETTINGS_PATH),
-    );
     let mascot_conf_dir = settings.active_mascot_dir(base_dir).join("conf");
     match MascotConfig::load_from_dir(&mascot_conf_dir) {
         Ok(mcfg) => {
-            let cage_cells = load_sprite_sheet_grid(Path::new(&config.cage_sprites_sheet), 4, 3);
+            let cage_cells =
+                load_sprite_sheet_grid(&base_dir.join(&config.cage_sprites_sheet), 4, 3);
             println!(
                 "Engine XML    : {} actions, {} behaviors ({} no menu), PlayGame={}, cage_frames={}",
                 mcfg.actions.len(),
@@ -236,8 +291,7 @@ fn run_check_config() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_test_media() -> ExitCode {
-    let base_dir = Path::new(".");
+fn run_test_media(base_dir: &Path) -> ExitCode {
     let messages = AiMessages::load_from_base_dir(base_dir);
     let provider = WindowsSmtcMediaProvider::new();
     let info = provider.fetch_current_media();
@@ -245,7 +299,7 @@ fn run_test_media() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_test_ai() -> ExitCode {
+fn run_test_ai(base_dir: &Path) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -258,8 +312,7 @@ fn run_test_ai() -> ExitCode {
     };
 
     runtime.block_on(async {
-        let base_dir = Path::new(".");
-        let config = AiConfig::load_default();
+        let config = AiConfig::load_from_path(&base_dir.join(asuna_core::DEFAULT_CONFIG_PATH));
         let messages = AiMessages::load_from_base_dir(base_dir);
 
         println!("=== Teste de Integração AI + LoL — Shimeji-Asuna (Rust) ===");

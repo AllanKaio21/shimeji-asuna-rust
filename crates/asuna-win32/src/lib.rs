@@ -31,13 +31,16 @@ pub use media::{
     parse_worker_line, MediaInfo, MediaSessionProvider, MediaSessionTracker, PlaybackStatus,
     WindowsSmtcMediaProvider,
 };
-pub use startup::{is_run_on_startup_enabled, set_run_on_startup};
+pub use startup::{
+    find_shimeji_run_entries, format_startup_command, is_run_on_startup_enabled,
+    is_shimeji_startup_enabled, set_run_on_startup, set_shimeji_run_on_startup,
+};
 pub use trash::{
     trash_files_safely, FileTrashService, SafeBatchTrashOutcome, TrashResult,
     WindowsFileTrashService,
 };
 pub use window::{
-    enable_dpi_awareness, read_active_window_title, NativeWindowApi, WindowHandle, WindowInfo,
-    WindowsNativeWindowApi,
+    attach_parent_console, enable_dpi_awareness, read_active_window_title, NativeWindowApi,
+    WindowHandle, WindowInfo, WindowsNativeWindowApi,
 };
 pub use window_nudge::{NudgePlan, WindowNudgeService, PUSH_STEPS, STEP_PX};
