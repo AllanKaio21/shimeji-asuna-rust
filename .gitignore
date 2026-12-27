@@ -1,0 +1,7 @@
+/target
+/legacy
+*.pdb
+*.log
+conf/sticky_note.json
+.DS_Store
+Thumbs.db

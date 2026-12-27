@@ -1,0 +1,31 @@
+[package]
+name = "asuna-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "asuna-app"
+path = "src/main.rs"
+
+[dependencies]
+asuna-core = { path = "../asuna-core" }
+asuna-engine = { path = "../asuna-engine" }
+asuna-integrations = { path = "../asuna-integrations" }
+asuna-ui = { path = "../asuna-ui" }
+asuna-win32 = { path = "../asuna-win32" }
+axum.workspace = true
+chrono.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[lints]
+workspace = true

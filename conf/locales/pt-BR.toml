@@ -1,0 +1,8 @@
+# Overrides modernos em TOML (UTF-8) para o idioma pt-BR.
+# Preserva exatamente espaços iniciais/finais que o formato Java .properties remove.
+
+[overrides]
+AiLolTipJoinSeparator = " e "
+AiUsagePrefix = "Hoje: "
+AiUsageEmpty = "Ainda estou acompanhando seu tempo de uso!"
+AiMediaNoTrack = "Nenhuma mídia tocando agora ({0})"

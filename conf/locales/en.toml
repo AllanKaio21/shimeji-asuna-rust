@@ -1,0 +1,8 @@
+# Modern UTF-8 TOML overrides for English locale.
+# Preserves exact leading/trailing spaces that Java .properties parsers strip.
+
+[overrides]
+AiLolTipJoinSeparator = " and "
+AiUsagePrefix = "Today: "
+AiUsageEmpty = "I am still tracking your usage time!"
+AiMediaNoTrack = "No media playing right now ({0})"

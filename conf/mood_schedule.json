@@ -1,0 +1,52 @@
+{
+  "blocks": [
+    {
+      "name": "MORNING_ENERGETIC",
+      "startHour": 6,
+      "endHour": 12,
+      "defaultAnimation": "MOOD_STRETCH",
+      "idleFrequencyMultiplier": 1.25,
+      "ollamaToneHint": "energetic, cheerful, encouraging morning vibe",
+      "fallbackMessages": [
+        "Bom dia! Bora começar com energia total hoje~",
+        "Acordei pronta! Já pegou seu café ou água?"
+      ]
+    },
+    {
+      "name": "AFTERNOON_FOCUS",
+      "startHour": 12,
+      "endHour": 18,
+      "defaultAnimation": "SIT",
+      "idleFrequencyMultiplier": 0.9,
+      "ollamaToneHint": "focused, supportive, lightly witty afternoon vibe",
+      "fallbackMessages": [
+        "Modo foco da tarde ativado! Tô de olho no seu progresso.",
+        "Boa tarde! Não esquece de piscar e beber água entre uma tarefa e outra."
+      ]
+    },
+    {
+      "name": "EVENING_CHILL",
+      "startHour": 18,
+      "endHour": 23,
+      "defaultAnimation": "DANGLE",
+      "idleFrequencyMultiplier": 1.0,
+      "ollamaToneHint": "relaxed, playful, cozy evening vibe",
+      "fallbackMessages": [
+        "Noitinha boa pra relaxar... ou jogar só mais uma partida!",
+        "Clima de descanso agora. Manda ver no que te faz feliz~"
+      ]
+    },
+    {
+      "name": "LATE_NIGHT_SLEEPY",
+      "startHour": 23,
+      "endHour": 6,
+      "defaultAnimation": "MOOD_YAWN",
+      "idleFrequencyMultiplier": 0.55,
+      "ollamaToneHint": "sleepy, cozy, gently teasing about staying up late",
+      "fallbackMessages": [
+        "*bocejo*... Já tá tarde, né? Vai dormir logo ou eu apago junto!",
+        "Madrugada chegou... Tô morrendo de sono aqui, não exagera!"
+      ]
+    }
+  ]
+}
