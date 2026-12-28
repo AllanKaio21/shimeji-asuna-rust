@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_usage();
+        print_usage(&base_dir);
         return ExitCode::SUCCESS;
     }
 
@@ -86,10 +86,18 @@ fn main() -> ExitCode {
             MascotConfig::load_from_dir(&settings.active_mascot_dir(&base_dir).join("conf"))
                 .map(|c| c.behaviors.into_iter().map(|b| b.name).collect())
                 .unwrap_or_default();
-        return match asuna_ui::run_studio(mode, base_dir, control_port, behavior_names) {
+        return match asuna_ui::run_studio(mode, base_dir.clone(), control_port, behavior_names) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("ERRO ao abrir Studio: {err}");
+                let messages = AiMessages::load_from_base_dir(&base_dir);
+                eprintln!(
+                    "{}",
+                    messages.format(
+                        "CliStudioOpenError",
+                        "ERROR opening Studio: {0}",
+                        &[&err.to_string()],
+                    )
+                );
                 ExitCode::FAILURE
             }
         };
@@ -148,27 +156,29 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-fn print_usage() {
+fn print_usage(base_dir: &Path) {
+    let messages = AiMessages::load_from_base_dir(base_dir);
+    let default_usage = "Shimeji (Rust) v{0}\n\
+         Usage: shimeji [OPTION]\n\
+         \n\
+         No options: launches the native Windows desktop mascot.\n\
+         \n\
+         Options:\n\
+         \t--gui             Launch the desktop mascot (default)\n\
+         \t--settings        Open Settings, Theme & Behaviors Studio\n\
+         \t--panel           Open the quick tray panel\n\
+         \t--stats           Open the Stats & About tab\n\
+         \t--base-dir PATH   Set the base directory containing conf/ and img/\n\
+         \t--check-config    Validate config, i18n, XML, sprites, and Win32\n\
+         \t--test-ai         Run simulated LoL review + live LLM test\n\
+         \t--test-media      Query current media via native WinRT SMTC\n\
+         \t--headless-smoke  Run headless E2E engine & fallback smoke test\n\
+         \t--validate-all    Run full [1/9..9/9] validation suite\n\
+         \t--version, -V     Show version\n\
+         \t--help, -h        Show this help";
     println!(
-        "Shimeji (Rust) v{}\n\
-         Uso: shimeji [OPÇÃO]\n\
-         \n\
-         Sem opções: inicia o mascote desktop nativo no Windows.\n\
-         \n\
-         Opções:\n\
-         \t--gui             Inicia o mascote desktop (padrão)\n\
-         \t--settings        Abre o Studio de Configurações, Tema & Comportamentos\n\
-         \t--panel           Abre o Painel Rápido da bandeja\n\
-         \t--stats           Abre a aba de Estatísticas e Sobre\n\
-         \t--base-dir PATH   Define o diretório base contendo conf/ e img/\n\
-         \t--check-config    Valida config, i18n, XML, sprites e Win32\n\
-         \t--test-ai         Executa avaliação LoL simulada + teste ao vivo no Ollama\n\
-         \t--test-media      Consulta a mídia atual via WinRT SMTC nativo\n\
-         \t--headless-smoke  Executa teste E2E headless do motor e fallbacks\n\
-         \t--validate-all    Executa validação completa [1/9..9/9] (sprites, behaviors, UI, OS, Ollama)\n\
-         \t--version, -V     Exibe a versão\n\
-         \t--help, -h        Exibe esta ajuda",
-        env!("CARGO_PKG_VERSION")
+        "{}",
+        messages.format("CliUsageText", default_usage, &[env!("CARGO_PKG_VERSION")])
     );
 }
 
@@ -190,8 +200,8 @@ fn run_check_config(base_dir: &Path) -> ExitCode {
     );
     let sticky = StickyNoteStore::new(base_dir.join(&config.sticky_note_file));
     let guard = TrashSafetyGuard::new(base_dir);
-    let sample_reply =
-        parse_action_and_text(Some("WAVE|Olá! Core em Rust funcionando!"), &messages);
+    let smoke_line = messages.get("CliCheckSmokeReply", "WAVE|Hello! Rust core working!");
+    let sample_reply = parse_action_and_text(Some(&smoke_line), &messages);
     let root_check = guard.check(guard.shimeji_root(), &messages);
     let sample_weather = WeatherCondition::classify(0, 24.0);
 
@@ -199,8 +209,12 @@ fn run_check_config(base_dir: &Path) -> ExitCode {
         &base_dir.join(asuna_core::DEFAULT_SETTINGS_PATH),
     );
     println!(
-        "=== Diagnóstico de Configuração — {} ===",
-        settings.display_app_title()
+        "{}",
+        messages.format(
+            "CliCheckConfigHeader",
+            "=== Configuration Diagnostics — {0} ===",
+            &[&settings.display_app_title()],
+        )
     );
     println!(
         "Config AI     : enabled={}, cooldown={}s, timeout={}s, max_tokens={}, temp={:.2}, providers_file={}",
@@ -219,36 +233,61 @@ fn run_check_config(base_dir: &Path) -> ExitCode {
             p.name,
             p.model,
             p.base_url,
-            p.api_key_status_label()
+            p.localized_api_key_status(&messages)
         );
     }
     println!(
-        "Integrações   : lol={}, media={}, webhook_port={}, weather={}, cursor={}",
-        config.lol_enabled,
-        config.media_enabled,
-        config.webhook_port,
-        config.weather_enabled,
-        config.cursor_interaction_enabled
+        "{}",
+        messages.format(
+            "CliCheckIntegrations",
+            "Integrations  : lol={0}, media={1}, webhook_port={2}, weather={3}, cursor={4}",
+            &[
+                &config.lol_enabled.to_string(),
+                &config.media_enabled.to_string(),
+                &config.webhook_port.to_string(),
+                &config.weather_enabled.to_string(),
+                &config.cursor_interaction_enabled.to_string(),
+            ],
+        )
     );
     println!("Cage sprite   : {}", config.cage_sprites_sheet);
     println!(
-        "Idioma (i18n) : {:?} ({} chaves carregadas)",
-        messages.active_language(),
-        messages.len()
+        "{}",
+        messages.format(
+            "CliCheckLanguage",
+            "Language(i18n): {0} ({1} keys loaded)",
+            &[
+                &format!("{:?}", messages.active_language()),
+                &messages.len().to_string(),
+            ],
+        )
     );
     println!(
-        "Mood schedule : {} bloco(s) ({})",
-        mood.blocks().len(),
-        config.mood_schedule_file
+        "{}",
+        messages.format(
+            "CliCheckMood",
+            "Mood schedule : {0} block(s) ({1})",
+            &[&mood.blocks().len().to_string(), &config.mood_schedule_file],
+        )
     );
     println!(
-        "Sticky note   : arquivo={}, ativo={}",
-        sticky.path().display(),
-        sticky.load().is_some()
+        "{}",
+        messages.format(
+            "CliCheckSticky",
+            "Sticky note   : file={0}, active={1}",
+            &[
+                &sticky.path().display().to_string(),
+                &sticky.load().is_some().to_string(),
+            ],
+        )
     );
     println!(
-        "Trash guard   : raiz protegida={} ({})",
-        !root_check.allowed, root_check.reason
+        "{}",
+        messages.format(
+            "CliCheckTrash",
+            "Trash guard   : root_protected={0} ({1})",
+            &[&(!root_check.allowed).to_string(), &root_check.reason],
+        )
     );
     println!(
         "Parser smoke  : action={:?} -> behavior='{}', text='{}', valid={}",
@@ -285,22 +324,41 @@ fn run_check_config(base_dir: &Path) -> ExitCode {
             let cage_cells =
                 load_sprite_sheet_grid(&base_dir.join(&config.cage_sprites_sheet), 4, 3);
             println!(
-                "Engine XML    : {} actions, {} behaviors ({} no menu), PlayGame={}, cage_frames={}",
-                mcfg.actions.len(),
-                mcfg.behaviors.len(),
-                mcfg.visible_menu_behaviors().len(),
-                mcfg.get_behavior("PlayGame").is_some(),
-                cage_cells.len()
+                "{}",
+                messages.format(
+                    "CliCheckEngineXml",
+                    "Engine XML    : {0} actions, {1} behaviors ({2} in menu), PlayGame={3}, cage_frames={4}",
+                    &[
+                        &mcfg.actions.len().to_string(),
+                        &mcfg.behaviors.len().to_string(),
+                        &mcfg.visible_menu_behaviors().len().to_string(),
+                        &mcfg.get_behavior("PlayGame").is_some().to_string(),
+                        &cage_cells.len().to_string(),
+                    ],
+                )
             );
         }
         Err(err) => {
-            eprintln!("ERRO: falha ao carregar XML de mascote: {err}");
+            eprintln!(
+                "{}",
+                messages.format(
+                    "CliXmlLoadError",
+                    "ERROR: failed to load mascot XML ({0}): {1}",
+                    &[&mascot_conf_dir.display().to_string(), &err.to_string()],
+                )
+            );
             return ExitCode::FAILURE;
         }
     }
 
     if root_check.allowed {
-        eprintln!("ERRO: TrashSafetyGuard não protegeu a raiz do workspace!");
+        eprintln!(
+            "{}",
+            messages.get(
+                "CliTrashGuardError",
+                "ERROR: TrashSafetyGuard did not protect the workspace root!"
+            )
+        );
         return ExitCode::FAILURE;
     }
 
@@ -322,7 +380,15 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("ERRO: falha ao iniciar runtime Tokio: {err}");
+            let messages = AiMessages::load_from_base_dir(base_dir);
+            eprintln!(
+                "{}",
+                messages.format(
+                    "CliTokioInitError",
+                    "ERROR: failed to start Tokio runtime: {0}",
+                    &[&err.to_string()],
+                )
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -331,21 +397,63 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
         let config = AiConfig::load_from_base_dir(base_dir);
         let messages = AiMessages::load_from_base_dir(base_dir);
 
-        println!("=== Teste de Integração AI + LoL — Shimeji-Asuna (Rust) ===");
+        println!(
+            "{}",
+            messages.get(
+                "CliTestAiHeader",
+                "=== AI + LoL Integration Test — Shimeji-Asuna (Rust) ==="
+            )
+        );
         let sim_json = LolGameStateTracker::build_simulated_match_json();
         let Some(eval) = LolGameStateTracker::evaluate_match_and_build(sim_json, &messages) else {
-            eprintln!("ERRO: falha ao avaliar partida simulada de LoL.");
+            eprintln!(
+                "{}",
+                messages.get(
+                    "CliLolSimError",
+                    "ERROR: failed to evaluate simulated LoL match."
+                )
+            );
             return ExitCode::FAILURE;
         };
 
-        println!("Campeão       : {}", eval.champion_name);
         println!(
-            "Placar        : {}/{}/{} | {} CS | {} ouro",
-            eval.kills, eval.deaths, eval.assists, eval.creep_score, eval.current_gold
+            "{}",
+            messages.format("CliTestAiChampion", "Champion      : {0}", &[&eval.champion_name])
         );
-        println!("Itens         : {}", eval.items_summary);
-        println!("Recomendação  : {}", eval.recommendation);
-        println!("Resumo offline: {}", eval.offline_summary);
+        println!(
+            "{}",
+            messages.format(
+                "CliTestAiScore",
+                "Score         : {0}/{1}/{2} | {3} CS | {4} gold",
+                &[
+                    &eval.kills.to_string(),
+                    &eval.deaths.to_string(),
+                    &eval.assists.to_string(),
+                    &eval.creep_score.to_string(),
+                    &eval.current_gold.to_string(),
+                ],
+            )
+        );
+        println!(
+            "{}",
+            messages.format("CliTestAiItems", "Items         : {0}", &[&eval.items_summary])
+        );
+        println!(
+            "{}",
+            messages.format(
+                "CliTestAiTip",
+                "Recommendation: {0}",
+                &[&eval.recommendation]
+            )
+        );
+        println!(
+            "{}",
+            messages.format(
+                "CliTestAiOffline",
+                "Offline summary: {0}",
+                &[&eval.offline_summary]
+            )
+        );
 
         let service = LlmService::new(config);
         let init = service.initialize().await;
@@ -369,11 +477,24 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
                     );
                 }
                 Err(err) => {
-                    println!("LLM query     : erro ({err}) — usando resumo offline acima.");
+                    println!(
+                        "{}",
+                        messages.format(
+                            "CliTestAiLlmError",
+                            "LLM query     : error ({0}) — using offline summary above.",
+                            &[&err.to_string()],
+                        )
+                    );
                 }
             }
         } else {
-            println!("LLM query     : pulado (nenhum provedor disponível ou IA desativada).");
+            println!(
+                "{}",
+                messages.get(
+                    "CliTestAiLlmSkipped",
+                    "LLM query     : skipped (no provider available or AI disabled)."
+                )
+            );
         }
 
         service.shutdown();

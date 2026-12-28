@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use asuna_core::{AiConfig, AiProviderConfig};
+use asuna_core::{AiConfig, AiMessages, AiProviderConfig};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use tracing::{info, warn};
@@ -19,13 +19,13 @@ use crate::ollama::{find_ollama_executable, parse_installed_models, pick_best_av
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Built-in local fallback phrases (`ACTION|PHRASE`) returned when every configured provider fails.
+/// Built-in English fallback phrases (`ACTION|PHRASE`) returned when every configured provider fails.
 pub const DEFAULT_LOCAL_FALLBACK_PHRASES: &[&str] = &[
-    "WAVE|Estou por aqui se precisar de mim!",
-    "SIT|Tudo tranquilo por aqui~",
-    "JUMP|Opa! Me perdi nos pensamentos, mas continuo atenta!",
-    "WAVE|Sem conexão com a IA agora, mas sigo te fazendo companhia!",
-    "IDLE|Hmm, o sinal da IA falhou... já volto a ficar tagarela!",
+    "WAVE|I am right here if you need me!",
+    "SIT|Everything is calm around here~",
+    "JUMP|Oops! Got lost in thought, still watching!",
+    "WAVE|No AI connection right now, still keeping you company!",
+    "IDLE|Hmm, the AI signal dropped... I will be chatty again soon!",
 ];
 
 /// Detailed error produced by a single OpenAI-compatible provider attempt.
@@ -42,18 +42,47 @@ pub enum ProviderError {
     EmptyResponse,
 }
 
+impl ProviderError {
+    /// Formats this error using the active [`AiMessages`] locale bundle.
+    pub fn localized(&self, messages: &AiMessages) -> String {
+        match self {
+            Self::Disabled => messages.get("AiErrProviderDisabled", "provider disabled"),
+            Self::MissingApiKey => {
+                messages.get("AiErrMissingApiKey", "missing API key or unset env var")
+            }
+            Self::RateLimited(d) => {
+                messages.format("AiErrRateLimited", "HTTP 429 (rate limit): {0}", &[d])
+            }
+            Self::Unauthorized(d) => {
+                messages.format("AiErrUnauthorized", "authentication error: {0}", &[d])
+            }
+            Self::HttpStatus { status, detail } => messages.format(
+                "AiErrHttpStatus",
+                "HTTP {0}: {1}",
+                &[&status.to_string(), detail],
+            ),
+            Self::Network(d) => messages.format("AiErrNetwork", "network error: {0}", &[d]),
+            Self::Timeout(d) => messages.format("AiErrTimeout", "timeout: {0}", &[d]),
+            Self::InvalidResponse(d) => {
+                messages.format("AiErrInvalidResponse", "invalid JSON response: {0}", &[d])
+            }
+            Self::EmptyResponse => messages.get("AiErrEmptyResponse", "empty model response"),
+        }
+    }
+}
+
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Disabled => write!(f, "provedor desativado"),
-            Self::MissingApiKey => write!(f, "chave de API ausente ou env var não definida"),
+            Self::Disabled => write!(f, "provider disabled"),
+            Self::MissingApiKey => write!(f, "missing API key or unset env var"),
             Self::RateLimited(d) => write!(f, "HTTP 429 (rate limit): {d}"),
-            Self::Unauthorized(d) => write!(f, "erro de autenticação: {d}"),
+            Self::Unauthorized(d) => write!(f, "authentication error: {d}"),
             Self::HttpStatus { status, detail } => write!(f, "HTTP {status}: {detail}"),
-            Self::Network(d) => write!(f, "erro de rede: {d}"),
+            Self::Network(d) => write!(f, "network error: {d}"),
             Self::Timeout(d) => write!(f, "timeout: {d}"),
-            Self::InvalidResponse(d) => write!(f, "resposta JSON inválida: {d}"),
-            Self::EmptyResponse => write!(f, "resposta vazia do modelo"),
+            Self::InvalidResponse(d) => write!(f, "invalid JSON response: {d}"),
+            Self::EmptyResponse => write!(f, "empty model response"),
         }
     }
 }
@@ -134,7 +163,7 @@ impl OpenAiCompatibleClient {
     ) -> Result<LlmReply, ProviderError> {
         let raw_url = provider.base_url.trim();
         if raw_url.is_empty() {
-            return Err(ProviderError::InvalidResponse("base_url vazia".into()));
+            return Err(ProviderError::InvalidResponse("empty base_url".into()));
         }
         // Avoid Windows IPv6 ::1 fallback delay (~2s per call) when targeting local HTTP services.
         let url = normalize_loopback_url(raw_url);
@@ -292,7 +321,7 @@ impl LlmService {
     pub async fn initialize(&self) -> LlmInitResult {
         if !self.config.enabled {
             self.ready.store(false, Ordering::SeqCst);
-            self.set_error("IA desativada nas configurações");
+            self.set_error("AI disabled in settings");
             return LlmInitResult {
                 status: LlmInitStatus::Disabled,
                 active_provider: None,
@@ -311,7 +340,7 @@ impl LlmService {
 
         if enabled.is_empty() {
             self.ready.store(false, Ordering::SeqCst);
-            self.set_error("Nenhum provedor de IA habilitado em ai_providers");
+            self.set_error("No AI providers enabled in ai_providers");
             return LlmInitResult {
                 status: LlmInitStatus::NoEnabledProviders,
                 active_provider: None,
@@ -339,7 +368,7 @@ impl LlmService {
             } else if p.api_key.trim().is_empty() || p.resolve_api_key().is_some() {
                 ready_candidates.push((p.name.clone(), p.model.clone()));
             } else {
-                errors.push(format!("{}: chave de API ausente ({})", p.name, p.api_key));
+                errors.push(format!("{}: missing API key ({})", p.name, p.api_key));
             }
         }
 
@@ -356,14 +385,14 @@ impl LlmService {
                 status: LlmInitStatus::Ready,
                 active_provider: Some(first_name.clone()),
                 active_model: Some(first_model.clone()),
-                detail: format!("Pronto: {summary}"),
+                detail: format!("Ready: {summary}"),
                 started_local_server: started_local,
             };
         }
 
         self.ready.store(false, Ordering::SeqCst);
         let detail = if errors.is_empty() {
-            "Nenhum provedor disponível".to_string()
+            "No providers available".to_string()
         } else {
             errors.join(" | ")
         };
@@ -386,7 +415,7 @@ impl LlmService {
     ) -> Result<LlmReply, IntegrationError> {
         if !self.config.enabled {
             return Err(IntegrationError::OllamaUnavailable(
-                "IA desativada nas configurações".into(),
+                "AI disabled in settings".into(),
             ));
         }
 
@@ -447,7 +476,7 @@ impl LlmService {
     }
 
     /// Cooldown-aware async call that never fails: returns `None` while cooling down (making
-    /// zero HTTP calls), and falls back to a local `ACAO|FRASE` phrase if every provider fails.
+    /// zero HTTP calls), and falls back to a local `ACTION|PHRASE` phrase if every provider fails.
     pub async fn ask_with_fallback(
         &self,
         system_prompt: &str,
@@ -478,10 +507,17 @@ impl LlmService {
         }
     }
 
-    /// Picks the next built-in local fallback phrase in `ACAO|FRASE` format.
+    /// Picks the next built-in local fallback phrase in `ACTION|PHRASE` format.
     pub fn next_local_fallback_phrase(&self) -> &'static str {
         let idx = self.fallback_cursor.fetch_add(1, Ordering::Relaxed) as usize;
         DEFAULT_LOCAL_FALLBACK_PHRASES[idx % DEFAULT_LOCAL_FALLBACK_PHRASES.len()]
+    }
+
+    /// Picks the next localized fallback phrase in `ACTION|PHRASE` format using `AiMessages`.
+    pub fn next_local_fallback_phrase_localized(&self, messages: &AiMessages) -> String {
+        let phrases = messages.get_indexed("AiLocalFallback", DEFAULT_LOCAL_FALLBACK_PHRASES);
+        let idx = self.fallback_cursor.fetch_add(1, Ordering::Relaxed) as usize;
+        phrases[idx % phrases.len()].clone()
     }
 
     /// Stops any local `ollama serve` process started by this service.
@@ -515,10 +551,10 @@ impl LlmService {
 
         if tags_json.is_none() {
             let Some(exe) = find_ollama_executable() else {
-                return Err("Ollama não encontrado".into());
+                return Err("Ollama not found".into());
             };
             if !self.start_ollama_process(&exe) {
-                return Err("falha ao iniciar ollama serve".into());
+                return Err("failed to start ollama serve".into());
             }
             *started_local = true;
 
@@ -534,7 +570,7 @@ impl LlmService {
         }
 
         let Some(body) = tags_json else {
-            return Err(format!("Ollama offline em {origin}"));
+            return Err(format!("Ollama offline at {origin}"));
         };
 
         let installed = parse_installed_models(&body);
@@ -548,7 +584,7 @@ impl LlmService {
             }
             best
         } else if installed.is_empty() {
-            return Err(format!("nenhum modelo instalado (ex.: {})", provider.model));
+            return Err(format!("no models installed (e.g. {})", provider.model));
         } else {
             provider.model.clone()
         };
@@ -692,7 +728,7 @@ fn normalize_loopback_url(url: &str) -> String {
 fn truncate_detail(raw: &str) -> String {
     let trimmed = raw.trim().replace(['\r', '\n'], " ");
     if trimmed.is_empty() {
-        return "sem detalhes".to_string();
+        return "no details".to_string();
     }
     let mut chars = trimmed.chars();
     let head: String = chars.by_ref().take(120).collect();

@@ -604,7 +604,7 @@ impl BridgeHandle {
                 _ => llm.active_model(),
             };
             self.ai_ready.store(true, Ordering::SeqCst);
-            self.record_log(format!("IA pronta: {label}"));
+            self.record_log(msgs.format("AiLogReady", "AI ready: {0}", &[&label]));
             let _ = self.tx.send(BridgeEffect::ShowBubble {
                 text: msgs.format(
                     "AiGreetingOnline",
@@ -615,9 +615,10 @@ impl BridgeHandle {
             });
         } else {
             self.ai_ready.store(false, Ordering::SeqCst);
-            self.record_log(format!(
-                "IA indisponível: {:?} ({})",
-                init.status, init.detail
+            self.record_log(msgs.format(
+                "AiLogUnavailable",
+                "AI unavailable: {0} ({1})",
+                &[&format!("{:?}", init.status), &init.detail],
             ));
             let fallback = build_llm_fallback_message(&init, &msgs);
             let _ = self.tx.send(BridgeEffect::ShowBubble {
@@ -688,16 +689,20 @@ impl BridgeHandle {
 
         if let Some(reply) = reply_opt {
             if reply.from_fallback {
-                let text = fallback_text
-                    .unwrap_or_else(|| parse_action_and_text(Some(&reply.content), &msgs).text);
-                let parsed = parse_action_and_text(Some(&reply.content), &msgs);
-                let act = fallback_action.unwrap_or(parsed.action);
-                self.record_log(format!("[local-fallback] {text}"));
-                let _ = self.tx.send(BridgeEffect::ApplyAiReply {
-                    action: act,
-                    text: Some(text),
-                    duration_ms,
+                let text = fallback_text.unwrap_or_else(|| {
+                    let raw = llm.next_local_fallback_phrase_localized(&msgs);
+                    parse_action_and_text(Some(&raw), &msgs).text
                 });
+                self.record_log(format!("[local-fallback] {text}"));
+                if let Some(act) = fallback_action {
+                    let _ = self.tx.send(BridgeEffect::ApplyAiReply {
+                        action: act,
+                        text: Some(text),
+                        duration_ms,
+                    });
+                } else {
+                    let _ = self.tx.send(BridgeEffect::ShowBubble { text, duration_ms });
+                }
             } else {
                 let parsed = parse_action_and_text(Some(&reply.content), &msgs);
                 let act = if parsed.valid_format {
@@ -761,7 +766,7 @@ pub fn start_background_services(
         last_ai_call_ms: Arc::new(AtomicU64::new(0)),
         last_webhook_ms: Arc::new(AtomicU64::new(0)),
         status: Arc::new(Mutex::new(BridgeStatusSnapshot {
-            ollama_status: "Inicializando...".into(),
+            ollama_status: messages.get("AiStatusInitializing", "Initializing..."),
             ollama_detail: String::new(),
             lol_in_game: false,
             webhook_port: if config.webhook_enabled {

@@ -2,7 +2,7 @@
 
 use asuna_core::{Point, Rect};
 
-const BORDER_TOLERANCE_PX: i32 = 1;
+const BORDER_TOLERANCE_PX: i32 = 0;
 
 /// Screen-space cursor coordinate and per-tick delta velocity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

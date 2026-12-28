@@ -1,9 +1,20 @@
 //! Lightweight native Win32 modal input dialog for creating/editing sticky notes.
 
-/// Opens a centered modal dialog and returns the submitted note text, or `None` if canceled.
+/// Opens a centered modal dialog with English default button labels.
+pub fn prompt_sticky_note(title: &str, prompt: &str, initial_text: &str) -> Option<String> {
+    prompt_sticky_note_localized(title, prompt, initial_text, "OK", "Cancel")
+}
+
+/// Opens a centered modal dialog with custom localized button labels, returning `None` if canceled.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub fn prompt_sticky_note(title: &str, prompt: &str, initial_text: &str) -> Option<String> {
+pub fn prompt_sticky_note_localized(
+    title: &str,
+    prompt: &str,
+    initial_text: &str,
+    ok_label: &str,
+    cancel_label: &str,
+) -> Option<String> {
     use std::cell::{Cell, RefCell};
     use std::sync::Once;
     use windows::core::PCWSTR;
@@ -101,8 +112,8 @@ pub fn prompt_sticky_note(title: &str, prompt: &str, initial_text: &str) -> Opti
     let title_w = to_wide(title);
     let prompt_w = to_wide(prompt);
     let init_w = to_wide(initial_text);
-    let ok_w = to_wide("OK");
-    let cancel_w = to_wide("Cancelar");
+    let ok_w = to_wide(ok_label);
+    let cancel_w = to_wide(cancel_label);
     let static_w = to_wide("STATIC");
     let edit_w = to_wide("EDIT");
     let button_w = to_wide("BUTTON");
@@ -264,6 +275,12 @@ pub fn prompt_sticky_note(title: &str, prompt: &str, initial_text: &str) -> Opti
 }
 
 #[cfg(not(windows))]
-pub fn prompt_sticky_note(_title: &str, _prompt: &str, _initial_text: &str) -> Option<String> {
+pub fn prompt_sticky_note_localized(
+    _title: &str,
+    _prompt: &str,
+    _initial_text: &str,
+    _ok_label: &str,
+    _cancel_label: &str,
+) -> Option<String> {
     None
 }

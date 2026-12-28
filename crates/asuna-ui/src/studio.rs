@@ -138,10 +138,20 @@ pub fn run_studio(
     let weather_city_query = ai_config.weather_city.clone();
 
     let (title, initial_size) = match mode {
-        StudioMode::TrayPanel => (format!("{app_title} — Painel"), [344.0, 590.0]),
-        StudioMode::Settings | StudioMode::Stats => {
-            (format!("{app_title} — Configurações"), [980.0, 700.0])
-        }
+        StudioMode::TrayPanel => (
+            format!(
+                "{app_title} — {}",
+                messages.get("StudioPanelTitleSuffix", "Panel")
+            ),
+            [344.0, 590.0],
+        ),
+        StudioMode::Settings | StudioMode::Stats => (
+            format!(
+                "{app_title} — {}",
+                messages.get("StudioSettingsTitleSuffix", "Settings")
+            ),
+            [980.0, 700.0],
+        ),
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -438,18 +448,27 @@ impl StudioApp {
                 self.messages =
                     AiMessages::load_for_language(&self.base_dir, &self.settings.language);
                 self.send_command(StudioCommand::ReloadAll);
-                self.set_toast("Configurações salvas e aplicadas ao vivo!");
+                let msg = self
+                    .messages
+                    .get("StudioToastSaved", "Settings saved and applied live!");
+                self.set_toast(msg);
                 true
             }
             (e1, e2, e3, e3b, e4) => {
-                self.set_toast(format!(
-                    "Erro ao salvar: {:?} {:?} {:?} {:?} {:?}",
+                let err_detail = format!(
+                    "{:?} {:?} {:?} {:?} {:?}",
                     e1.err(),
                     e2.err(),
                     e3.err(),
                     e3b.err(),
                     e4.err()
-                ));
+                );
+                let msg = self.messages.format(
+                    "StudioToastSaveError",
+                    "Error saving: {0}",
+                    &[&err_detail],
+                );
+                self.set_toast(msg);
                 false
             }
         }
@@ -492,13 +511,17 @@ impl StudioApp {
             if let Ok(res) = rx.try_recv() {
                 match res {
                     Ok(list) if !list.is_empty() => {
-                        self.city_search_status =
-                            Some(format!("{} cidade(s) encontrada(s)", list.len()));
+                        self.city_search_status = Some(self.messages.format(
+                            "StudioCityFoundCount",
+                            "{0} city/cities found",
+                            &[&list.len().to_string()],
+                        ));
                         self.city_results = list;
                     }
                     Ok(_) => {
                         self.city_results.clear();
-                        self.city_search_status = Some("Nenhuma cidade encontrada.".into());
+                        self.city_search_status =
+                            Some(self.messages.get("StudioCityNotFound", "No city found."));
                     }
                     Err(err) => {
                         self.city_results.clear();
@@ -512,11 +535,15 @@ impl StudioApp {
 
     fn trigger_ollama_test(&mut self) {
         let url = self.ai_config.ollama_url.clone();
+        let msgs = self.messages.clone();
         let (tx, rx) = mpsc::channel();
         self.ollama_test_rx = Some(rx);
-        self.ollama_test_status = Some("Conectando e listando modelos...".into());
+        self.ollama_test_status = Some(
+            self.messages
+                .get("StudioOllamaConnecting", "Connecting and listing models..."),
+        );
         std::thread::spawn(move || {
-            let res = test_and_list_ollama_models(&url);
+            let res = test_and_list_ollama_models(&url, &msgs);
             let _ = tx.send(res);
         });
     }
@@ -528,12 +555,22 @@ impl StudioApp {
         let timeout_secs = self.ai_config.ai_timeout_seconds.clamp(1, 30) as u64;
         let max_tokens = self.ai_config.ai_max_tokens.clamp(16, 128);
         let temperature = self.ai_config.ai_temperature;
+        let msgs = self.messages.clone();
         let (tx, rx) = mpsc::channel();
         self.provider_test_rx = Some(rx);
-        self.provider_test_status = Some((idx, "Testando /chat/completions...".into()));
+        self.provider_test_status = Some((
+            idx,
+            self.messages
+                .get("StudioProviderTesting", "Testing /chat/completions..."),
+        ));
         std::thread::spawn(move || {
-            let msg =
-                test_openai_provider_blocking(&provider, max_tokens, temperature, timeout_secs);
+            let msg = test_openai_provider_blocking(
+                &provider,
+                max_tokens,
+                temperature,
+                timeout_secs,
+                &msgs,
+            );
             let _ = tx.send((idx, msg));
         });
     }
@@ -543,17 +580,22 @@ impl StudioApp {
         if query.is_empty() {
             return;
         }
+        let msgs = self.messages.clone();
         let (tx, rx) = mpsc::channel();
         self.city_search_rx = Some(rx);
-        self.city_search_status = Some("Buscando cidade...".into());
+        self.city_search_status = Some(
+            self.messages
+                .get("StudioCitySearching", "Searching city..."),
+        );
         std::thread::spawn(move || {
-            let _ = tx.send(search_city_blocking(&query));
+            let _ = tx.send(search_city_blocking(&query, &msgs));
         });
     }
 
     fn render_tray_panel(&mut self, ctx: &egui::Context) {
         let p1 = to_c32(self.theme.primary1);
         let panel_bg = to_c32(self.theme.secondary2);
+        let msgs = self.messages.clone();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
@@ -584,17 +626,18 @@ impl StudioApp {
                                         .color(p1),
                                 );
                                 let status = if self.control_port.is_some() {
-                                    format!(
-                                        "{} ativa(s) • Ollama: {}",
-                                        self.snapshot.total_mascots,
-                                        if self.snapshot.ollama_status.is_empty() {
-                                            "..."
-                                        } else {
-                                            &self.snapshot.ollama_status
-                                        }
+                                    let ai_label = if self.snapshot.ollama_status.is_empty() {
+                                        "..."
+                                    } else {
+                                        &self.snapshot.ollama_status
+                                    };
+                                    msgs.format(
+                                        "StudioPanelStatusActive",
+                                        "{0} active • AI: {1}",
+                                        &[&self.snapshot.total_mascots.to_string(), ai_label],
                                     )
                                 } else {
-                                    "Modo standalone".into()
+                                    msgs.get("StudioPanelStatusStandalone", "Standalone mode")
                                 };
                                 ui.label(RichText::new(status).size(11.5));
                             });
@@ -607,42 +650,64 @@ impl StudioApp {
                     let bw = ui.available_width();
                     let bh = 36.0;
 
-                    if full_btn(ui, bw, bh, "Chamar Shimeji", true, &self.theme) {
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        &msgs.get("StudioPanelCallShimeji", "Call Shimeji"),
+                        true,
+                        &self.theme,
+                    ) {
                         self.send_command(StudioCommand::SpawnAnother);
                     }
                     let follow_label = if self.snapshot.following_cursor {
-                        "Seguir o cursor ✓"
+                        msgs.get("StudioPanelFollowCursorActive", "Follow cursor ✓")
                     } else {
-                        "Seguir o cursor"
+                        msgs.get("StudioPanelFollowCursor", "Follow cursor")
                     };
                     if full_btn(
                         ui,
                         bw,
                         bh,
-                        follow_label,
+                        &follow_label,
                         self.snapshot.following_cursor,
                         &self.theme,
                     ) && !self.send_command(StudioCommand::FollowCursor)
                     {
-                        self.set_toast(
-                            "Não foi possível conectar ao Shimeji em execução. Abra o shimeji.exe primeiro.",
-                        );
+                        self.set_toast(msgs.get(
+                            "StudioToastConnectFailed",
+                            "Could not connect to running Shimeji. Open shimeji.exe first.",
+                        ));
                     }
-                    if full_btn(ui, bw, bh, "Reduzir para um", false, &self.theme) {
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        &msgs.get("StudioPanelReduceToOne", "Reduce to one"),
+                        false,
+                        &self.theme,
+                    ) {
                         self.send_command(StudioCommand::ReduceToOne);
                     }
-                    if full_btn(ui, bw, bh, "Restaurar janelas", false, &self.theme) {
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        &msgs.get("StudioPanelRestoreWindows", "Restore windows"),
+                        false,
+                        &self.theme,
+                    ) {
                         self.send_command(StudioCommand::RestoreWindows);
                     }
 
                     ui.separator();
 
                     let allowed_label = if self.panel_show_allowed {
-                        "Comportamentos permitidos ▾"
+                        msgs.get("StudioPanelAllowedOpen", "Allowed behaviors ▾")
                     } else {
-                        "Comportamentos permitidos ▸"
+                        msgs.get("StudioPanelAllowedClosed", "Allowed behaviors ▸")
                     };
-                    if full_btn(ui, bw, bh, allowed_label, false, &self.theme) {
+                    if full_btn(ui, bw, bh, &allowed_label, false, &self.theme) {
                         self.panel_show_allowed = !self.panel_show_allowed;
                     }
                     if self.panel_show_allowed {
@@ -652,16 +717,40 @@ impl StudioApp {
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::same(8.0))
                             .show(ui, |ui| {
-                                for (flag, label) in [
-                                    (AllowedFlag::Breeding, "Reprodução / Clonagem"),
-                                    (AllowedFlag::Transients, "Transientes (TV)"),
-                                    (AllowedFlag::Transformation, "Transformação"),
-                                    (AllowedFlag::Throwing, "Jogar janelas"),
-                                    (AllowedFlag::Sounds, "Efeitos sonoros"),
-                                    (AllowedFlag::Multiscreen, "Múltiplas telas"),
+                                for (flag, key, def) in [
+                                    (
+                                        AllowedFlag::Breeding,
+                                        "StudioPanelAllowedBreeding",
+                                        "Breeding / Cloning",
+                                    ),
+                                    (
+                                        AllowedFlag::Transients,
+                                        "StudioPanelAllowedTransients",
+                                        "Transients (TV)",
+                                    ),
+                                    (
+                                        AllowedFlag::Transformation,
+                                        "StudioPanelAllowedTransformation",
+                                        "Transformation",
+                                    ),
+                                    (
+                                        AllowedFlag::Throwing,
+                                        "StudioPanelAllowedThrowing",
+                                        "Throwing windows",
+                                    ),
+                                    (
+                                        AllowedFlag::Sounds,
+                                        "StudioPanelAllowedSounds",
+                                        "Sound effects",
+                                    ),
+                                    (
+                                        AllowedFlag::Multiscreen,
+                                        "StudioPanelAllowedMultiscreen",
+                                        "Multiscreen",
+                                    ),
                                 ] {
                                     let mut checked = self.settings.get_allowed(flag);
-                                    if ui.checkbox(&mut checked, label).changed() {
+                                    if ui.checkbox(&mut checked, msgs.get(key, def)).changed() {
                                         self.settings.toggle_allowed(flag);
                                         let _ = self.settings.save_to_path(
                                             &self.base_dir.join(DEFAULT_SETTINGS_PATH),
@@ -672,18 +761,40 @@ impl StudioApp {
                             });
                     }
 
-                    if full_btn(ui, bw, bh, "Escolher Shimeji...", false, &self.theme) {
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        &msgs.get("StudioPanelChooseShimeji", "Choose Shimeji..."),
+                        false,
+                        &self.theme,
+                    ) {
                         self.switch_to_mode(ctx, StudioMode::Settings);
                         self.active_tab = SettingsTab::General;
                     }
-                    if full_btn(ui, bw, bh, "Configurações...", true, &self.theme) {
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        &msgs.get("StudioPanelSettings", "Settings..."),
+                        true,
+                        &self.theme,
+                    ) {
                         self.switch_to_mode(ctx, StudioMode::Settings);
                     }
 
                     let lang_label = if self.panel_show_lang {
-                        format!("Idioma ({}) ▾", self.settings.language)
+                        msgs.format(
+                            "StudioPanelLanguageOpen",
+                            "Language ({0}) ▾",
+                            &[&self.settings.language],
+                        )
                     } else {
-                        format!("Idioma ({}) ▸", self.settings.language)
+                        msgs.format(
+                            "StudioPanelLanguageClosed",
+                            "Language ({0}) ▸",
+                            &[&self.settings.language],
+                        )
                     };
                     if full_btn(ui, bw, bh, &lang_label, false, &self.theme) {
                         self.panel_show_lang = !self.panel_show_lang;
@@ -698,6 +809,10 @@ impl StudioApp {
                                     let _ = self
                                         .settings
                                         .save_to_path(&self.base_dir.join(DEFAULT_SETTINGS_PATH));
+                                    self.messages = AiMessages::load_for_language(
+                                        &self.base_dir,
+                                        &self.settings.language,
+                                    );
                                     self.send_command(StudioCommand::ReloadAll);
                                 }
                             }
@@ -707,14 +822,21 @@ impl StudioApp {
                     ui.separator();
 
                     let pause_label = if self.snapshot.paused {
-                        "Retomar animações"
+                        msgs.get("StudioPanelResume", "Resume animations")
                     } else {
-                        "Pausar animações"
+                        msgs.get("StudioPanelPause", "Pause animations")
                     };
-                    if full_btn(ui, bw, bh, pause_label, false, &self.theme) {
+                    if full_btn(ui, bw, bh, &pause_label, false, &self.theme) {
                         self.send_command(StudioCommand::TogglePause);
                     }
-                    if full_btn(ui, bw, bh, "Dispensar todos (Sair)", false, &self.theme) {
+                    if full_btn(
+                        ui,
+                        bw,
+                        bh,
+                        &msgs.get("StudioPanelDismissAllExit", "Dismiss all (Exit)"),
+                        false,
+                        &self.theme,
+                    ) {
                         self.send_command(StudioCommand::DismissAll);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -726,6 +848,7 @@ impl StudioApp {
         let p1 = to_c32(self.theme.primary1);
         let side_bg = to_c32(self.theme.secondary2);
         let border_c = to_c32(self.theme.secondary1);
+        let msgs = self.messages.clone();
 
         // Bottom Footer Bar
         egui::TopBottomPanel::bottom("studio_footer")
@@ -737,7 +860,10 @@ impl StudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Restaurar padrão").clicked() {
+                    if ui
+                        .button(msgs.get("StudioFooterRestoreDefaults", "Restore defaults"))
+                        .clicked()
+                    {
                         match self.active_tab {
                             SettingsTab::ThemeDesigner => {
                                 self.theme = ThemeConfig::from_preset(ThemePreset::AsunaCrimson);
@@ -753,7 +879,10 @@ impl StudioApp {
                                 self.settings = ShimejiSettings::default();
                             }
                         }
-                        self.set_toast("Valores padrão restaurados (clique em Aplicar/Salvar).");
+                        self.set_toast(msgs.get(
+                            "StudioToastDefaultsRestored",
+                            "Default values restored (click Apply/Save).",
+                        ));
                     }
 
                     if let Some((ref msg, when)) = self.status_toast {
@@ -765,7 +894,7 @@ impl StudioApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let save_btn = egui::Button::new(
-                            RichText::new("Salvar e Fechar")
+                            RichText::new(msgs.get("StudioFooterSaveClose", "Save and Close"))
                                 .color(Color32::WHITE)
                                 .strong(),
                         )
@@ -775,13 +904,19 @@ impl StudioApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui
-                            .add(egui::Button::new("Aplicar").min_size(Vec2::new(86.0, 30.0)))
+                            .add(
+                                egui::Button::new(msgs.get("StudioFooterApply", "Apply"))
+                                    .min_size(Vec2::new(86.0, 30.0)),
+                            )
                             .clicked()
                         {
                             self.save_all();
                         }
                         if ui
-                            .add(egui::Button::new("Cancelar").min_size(Vec2::new(86.0, 30.0)))
+                            .add(
+                                egui::Button::new(msgs.get("DialogCancel", "Cancel"))
+                                    .min_size(Vec2::new(86.0, 30.0)),
+                            )
                             .clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -816,28 +951,45 @@ impl StudioApp {
                             .strong()
                             .color(p1),
                     );
-                    ui.label(RichText::new("Configurações • Rust").size(11.5));
+                    ui.label(
+                        RichText::new(msgs.get("StudioSidebarSubtitle", "Settings • Rust"))
+                            .size(11.5),
+                    );
                 });
 
                 ui.add_space(14.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                for (tab, label) in [
-                    (SettingsTab::General, "Geral"),
-                    (SettingsTab::Behaviors, "Comportamentos & Ações"),
-                    (SettingsTab::Windows, "Janelas Interativas"),
-                    (SettingsTab::AiConfig, "IA & ai_config"),
-                    (SettingsTab::MoodSchedule, "Humor (Horários)"),
-                    (SettingsTab::ThemeDesigner, "Tema & Menu"),
-                    (SettingsTab::StatsAbout, "Estatísticas & Sobre"),
+                for (tab, key, def) in [
+                    (SettingsTab::General, "StudioTabGeneral", "General"),
+                    (
+                        SettingsTab::Behaviors,
+                        "StudioTabBehaviors",
+                        "Behaviors & Actions",
+                    ),
+                    (
+                        SettingsTab::Windows,
+                        "StudioTabWindows",
+                        "Interactive Windows",
+                    ),
+                    (SettingsTab::AiConfig, "StudioTabAi", "AI & ai_config"),
+                    (
+                        SettingsTab::MoodSchedule,
+                        "StudioTabMood",
+                        "Mood (Schedule)",
+                    ),
+                    (SettingsTab::ThemeDesigner, "StudioTabTheme", "Theme & Menu"),
+                    (SettingsTab::StatsAbout, "StudioTabStats", "Stats & About"),
                 ] {
                     let selected = self.active_tab == tab;
-                    let btn = egui::Button::new(RichText::new(label).strong().color(if selected {
-                        Color32::WHITE
-                    } else {
-                        to_c32(self.theme.text_color)
-                    }))
+                    let btn = egui::Button::new(RichText::new(msgs.get(key, def)).strong().color(
+                        if selected {
+                            Color32::WHITE
+                        } else {
+                            to_c32(self.theme.text_color)
+                        },
+                    ))
                     .fill(if selected { p1 } else { Color32::TRANSPARENT })
                     .min_size(Vec2::new(ui.available_width(), 34.0));
                     if ui.add(btn).clicked() {
@@ -869,18 +1021,29 @@ impl StudioApp {
 
     fn tab_general(&mut self, ui: &mut egui::Ui) {
         let mut pending_toast: Option<String> = None;
-        section_title(ui, "Configurações Gerais", &self.theme);
+        let msgs = self.messages.clone();
+        section_title(
+            ui,
+            &msgs.get("StudioGenTitle", "General Settings"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             ui.checkbox(
                 &mut self.settings.always_show_chooser,
-                "Sempre mostrar \"Escolher Shimeji\" ao iniciar",
+                msgs.get(
+                    "StudioGenAlwaysChooser",
+                    "Always show \"Choose Shimeji\" on startup",
+                ),
             );
             ui.checkbox(
                 &mut self.settings.always_show_info,
-                "Sempre mostrar tela de informações",
+                msgs.get("StudioGenAlwaysInfo", "Always show information screen"),
             );
             if ui
-                .checkbox(&mut self.run_on_startup, "Iniciar com o Windows")
+                .checkbox(
+                    &mut self.run_on_startup,
+                    msgs.get("StudioGenRunOnStartup", "Start with Windows"),
+                )
                 .changed()
             {
                 if let Ok(exe) = std::env::current_exe() {
@@ -893,31 +1056,38 @@ impl StudioApp {
                     ) {
                         Ok(()) => {
                             let msg = if self.run_on_startup {
-                                format!("Inicialização automática ativada como \"{app_title}\".")
+                                msgs.format(
+                                    "StudioToastStartupEnabled",
+                                    "Auto-start enabled as \"{0}\".",
+                                    &[&app_title],
+                                )
                             } else {
-                                "Inicialização automática desativada.".to_string()
+                                msgs.get("StudioToastStartupDisabled", "Auto-start disabled.")
                             };
                             pending_toast = Some(msg);
                         }
                         Err(err) => {
-                            pending_toast =
-                                Some(format!("Falha ao configurar inicialização: {err}"));
+                            pending_toast = Some(msgs.format(
+                                "StudioToastStartupFailed",
+                                "Failed to configure auto-start: {0}",
+                                &[&err],
+                            ));
                         }
                     }
                 }
             }
             ui.add_space(6.0);
             form_grid(ui, "general_form_grid", |ui| {
-                ui.label("Nome exibido:");
+                ui.label(msgs.get("StudioGenDisplayName", "Display name:"));
                 styled_text_edit(
                     ui,
                     &mut self.settings.shimeji_name_override,
-                    "Ex: Asuna, Miku, Rem...",
+                    &msgs.get("StudioGenDisplayNameHint", "E.g.: Asuna, Miku, Rem..."),
                     280.0,
                 );
                 ui.end_row();
 
-                ui.label("Idioma:");
+                ui.label(msgs.get("StudioGenLanguage", "Language:"));
                 egui::ComboBox::from_id_salt("lang_combo")
                     .selected_text(&self.settings.language)
                     .width(240.0)
@@ -929,7 +1099,7 @@ impl StudioApp {
                     });
                 ui.end_row();
 
-                ui.label("Conjunto de imagens:");
+                ui.label(msgs.get("StudioGenImageSet", "Image set:"));
                 let cur = self
                     .settings
                     .active_shimeji
@@ -956,10 +1126,14 @@ impl StudioApp {
         }
 
         ui.add_space(14.0);
-        section_title(ui, "Aparência do Mascote (Aplicação ao Vivo)", &self.theme);
+        section_title(
+            ui,
+            &msgs.get("StudioGenAppearanceTitle", "Mascot Appearance (Live Apply)"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             form_grid(ui, "appearance_grid", |ui| {
-                ui.label("Opacidade:");
+                ui.label(msgs.get("StudioGenOpacity", "Opacity:"));
                 let mut op = self.settings.opacity as f32;
                 if ui
                     .add(egui::Slider::new(&mut op, 10.0..=100.0).suffix("%"))
@@ -969,7 +1143,7 @@ impl StudioApp {
                 }
                 ui.end_row();
 
-                ui.label("Escala:");
+                ui.label(msgs.get("StudioGenScale", "Scale:"));
                 ui.add(
                     egui::Slider::new(&mut self.settings.scaling, 0.5..=4.0)
                         .step_by(0.1)
@@ -978,86 +1152,120 @@ impl StudioApp {
                 ui.end_row();
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Filtro de redimensionamento:").strong());
+            ui.label(RichText::new(msgs.get("StudioGenFilter", "Resampling filter:")).strong());
             ui.horizontal(|ui| {
                 ui.radio_value(
                     &mut self.settings.filter,
                     ScalingFilter::Nearest,
-                    ScalingFilter::Nearest.display_name_pt(),
+                    ScalingFilter::Nearest.localized_label(&msgs),
                 );
                 ui.radio_value(
                     &mut self.settings.filter,
                     ScalingFilter::Bicubic,
-                    ScalingFilter::Bicubic.display_name_pt(),
+                    ScalingFilter::Bicubic.localized_label(&msgs),
                 );
                 ui.radio_value(
                     &mut self.settings.filter,
                     ScalingFilter::Hqx,
-                    ScalingFilter::Hqx.display_name_pt(),
+                    ScalingFilter::Hqx.localized_label(&msgs),
                 );
             });
         });
 
         ui.add_space(14.0);
-        section_title(ui, "Modo Janela (Opcional)", &self.theme);
+        section_title(
+            ui,
+            &msgs.get("StudioGenWindowedTitle", "Windowed Mode (Optional)"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             ui.checkbox(
                 &mut self.settings.windowed_mode,
-                "Ativar modo janela (confinar Shimeji em uma área)",
+                msgs.get(
+                    "StudioGenWindowedEnable",
+                    "Enable windowed mode (confine Shimeji to an area)",
+                ),
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 num_field(
                     ui,
-                    "Largura",
+                    &msgs.get("StudioCommonWidth", "Width"),
                     egui::DragValue::new(&mut self.settings.windowed_width)
                         .range(320..=3840)
                         .suffix(" px"),
                 );
                 num_field(
                     ui,
-                    "Altura",
+                    &msgs.get("StudioCommonHeight", "Height"),
                     egui::DragValue::new(&mut self.settings.windowed_height)
                         .range(240..=2160)
                         .suffix(" px"),
                 );
-                ui.label("Cor fundo:");
+                ui.label(msgs.get("StudioGenBgColor", "Bg color:"));
                 styled_text_edit(ui, &mut self.settings.windowed_bg_hex, "#FFF9F2", 120.0);
             });
         });
     }
 
     fn tab_behaviors(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Comportamentos Permitidos (Categorias)", &self.theme);
+        let msgs = self.messages.clone();
+        section_title(
+            ui,
+            &msgs.get("StudioBehTitle", "Allowed Behaviors (Categories)"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             ui.columns(2, |cols| {
                 cols[0].checkbox(
                     &mut self.settings.breeding,
-                    "Reprodução / Clonagem (Mysterious Shadow)",
+                    msgs.get(
+                        "StudioBehBreeding",
+                        "Breeding / Cloning (Mysterious Shadow)",
+                    ),
                 );
                 cols[0].checkbox(
                     &mut self.settings.transients,
-                    "Transientes (TV do PlayGame)",
+                    msgs.get("StudioBehTransients", "Transients (PlayGame TV)"),
                 );
-                cols[0].checkbox(&mut self.settings.transformation, "Transformação");
-                cols[1].checkbox(&mut self.settings.throwing, "Jogar / empurrar janelas");
-                cols[1].checkbox(&mut self.settings.sounds, "Efeitos sonoros");
-                cols[1].checkbox(&mut self.settings.multiscreen, "Múltiplas telas");
+                cols[0].checkbox(
+                    &mut self.settings.transformation,
+                    msgs.get("StudioBehTransformation", "Transformation"),
+                );
+                cols[1].checkbox(
+                    &mut self.settings.throwing,
+                    msgs.get("StudioBehThrowing", "Throw / push windows"),
+                );
+                cols[1].checkbox(
+                    &mut self.settings.sounds,
+                    msgs.get("StudioBehSounds", "Sound effects"),
+                );
+                cols[1].checkbox(
+                    &mut self.settings.multiscreen,
+                    msgs.get("StudioBehMultiscreen", "Multiscreen"),
+                );
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Desativar clonagem rápido").clicked() {
+                if ui
+                    .button(msgs.get("StudioBehQuickDisableClone", "Quick disable cloning"))
+                    .clicked()
+                {
                     self.settings.breeding = false;
                     self.settings
                         .disabled_behaviors
                         .insert("Mysterious Shadow".into());
                 }
-                if ui.button("Permitir todos").clicked() {
+                if ui
+                    .button(msgs.get("StudioBehAllowAll", "Allow all"))
+                    .clicked()
+                {
                     self.settings.restore_allowed_defaults();
                 }
-                ui.label(format!(
-                    "{} ação(ões) desativada(s) individualmente",
-                    self.settings.disabled_behaviors.len()
+                ui.label(msgs.format(
+                    "StudioBehDisabledCount",
+                    "{0} action(s) individually disabled",
+                    &[&self.settings.disabled_behaviors.len().to_string()],
                 ));
             });
         });
@@ -1065,22 +1273,25 @@ impl StudioApp {
         ui.add_space(12.0);
         section_title(
             ui,
-            "Controle Individual por Ação (behaviors.xml)",
+            &msgs.get(
+                "StudioBehIndividualTitle",
+                "Per-Action Control (behaviors.xml)",
+            ),
             &self.theme,
         );
         let theme_copy = self.theme.clone();
         let mut test_behavior: Option<String> = None;
         card(ui, &theme_copy, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Buscar ação:");
+                ui.label(msgs.get("StudioBehSearch", "Search action:"));
                 let search_w = (ui.available_width() - 105.0).max(160.0);
                 styled_text_edit(
                     ui,
                     &mut self.behavior_search,
-                    "Ex: PlayGame, dormir, sombra...",
+                    &msgs.get("StudioBehSearchHint", "E.g.: PlayGame, sleep, shadow..."),
                     search_w,
                 );
-                if ui.button("Limpar").clicked() {
+                if ui.button(msgs.get("StudioCommonClear", "Clear")).clicked() {
                     self.behavior_search.clear();
                 }
             });
@@ -1088,12 +1299,13 @@ impl StudioApp {
 
             let needle = self.behavior_search.trim().to_ascii_lowercase();
             let names = self.behavior_names.clone();
+            let test_label = msgs.get("StudioCommonTest", "Test");
 
             egui::ScrollArea::vertical()
                 .max_height(340.0)
                 .show(ui, |ui| {
                     for name in names {
-                        let label = self.messages.get(&name, &name);
+                        let label = msgs.get(&name, &name);
                         if !needle.is_empty()
                             && !name.to_ascii_lowercase().contains(&needle)
                             && !label.to_ascii_lowercase().contains(&needle)
@@ -1123,7 +1335,7 @@ impl StudioApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.button("Testar").clicked() {
+                                            if ui.button(&test_label).clicked() {
                                                 test_behavior = Some(name.clone());
                                             }
                                         },
@@ -1135,37 +1347,49 @@ impl StudioApp {
         });
         if let Some(name) = test_behavior {
             if self.send_command(StudioCommand::SetBehavior { name: name.clone() }) {
-                self.set_toast(format!(
-                    "Executando '{name}' em {}!",
-                    self.settings.active_mascot_name()
+                self.set_toast(msgs.format(
+                    "StudioToastRunningBehavior",
+                    "Running '{0}' on {1}!",
+                    &[&name, self.settings.active_mascot_name()],
                 ));
             } else {
-                self.set_toast(
-                    "Não foi possível conectar ao Shimeji em execução. Abra o shimeji.exe primeiro.",
-                );
+                self.set_toast(msgs.get(
+                    "StudioToastConnectFailed",
+                    "Could not connect to running Shimeji. Open shimeji.exe first.",
+                ));
             }
         }
     }
 
     fn tab_windows(&mut self, ui: &mut egui::Ui) {
+        let msgs = self.messages.clone();
+        let remove_label = msgs.get("StudioCommonRemove", "Remove");
+        let add_label = msgs.get("StudioCommonAdd", "Add");
         section_title(
             ui,
-            "Janelas Interativas (Whitelist / Blacklist)",
+            &msgs.get(
+                "StudioWinTitle",
+                "Interactive Windows (Whitelist / Blacklist)",
+            ),
             &self.theme,
         );
         card(ui, &self.theme, |ui| {
-            ui.label(
-                "Lista de permissões: títulos que contêm qualquer termo abaixo viram chão/parede. Deixe vazio para aceitar todas as janelas não bloqueadas.",
-            );
+            ui.label(msgs.get(
+                "StudioWinWhitelistDesc",
+                "Allow list: titles containing any term below become floor/wall. Leave empty to allow all non-blocked windows.",
+            ));
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 120.0).max(200.0);
                 styled_text_edit(
                     ui,
                     &mut self.new_whitelist,
-                    "Ex: Chrome, VS Code, Discord...",
+                    &msgs.get(
+                        "StudioWinWhitelistHint",
+                        "E.g.: Chrome, VS Code, Discord...",
+                    ),
                     w,
                 );
-                if ui.button("Adicionar").clicked() {
+                if ui.button(&add_label).clicked() {
                     let t = self.new_whitelist.trim().to_string();
                     if !t.is_empty() && !self.settings.interactive_windows.contains(&t) {
                         self.settings.interactive_windows.push(t);
@@ -1176,7 +1400,7 @@ impl StudioApp {
             ui.add_space(4.0);
             let mut remove_wl = None;
             for (i, item) in self.settings.interactive_windows.iter().enumerate() {
-                if chip_row(ui, item, &self.theme) {
+                if chip_row(ui, item, &remove_label, &self.theme) {
                     remove_wl = Some(i);
                 }
             }
@@ -1187,11 +1411,19 @@ impl StudioApp {
 
         ui.add_space(14.0);
         card(ui, &self.theme, |ui| {
-            ui.label("Lista de bloqueios (sempre ignoradas — tem prioridade sobre a whitelist):");
+            ui.label(msgs.get(
+                "StudioWinBlacklistDesc",
+                "Block list (always ignored — takes priority over whitelist):",
+            ));
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 120.0).max(200.0);
-                styled_text_edit(ui, &mut self.new_blacklist, "Ex: BongoCat, Overlay...", w);
-                if ui.button("Adicionar").clicked() {
+                styled_text_edit(
+                    ui,
+                    &mut self.new_blacklist,
+                    &msgs.get("StudioWinBlacklistHint", "E.g.: BongoCat, Overlay..."),
+                    w,
+                );
+                if ui.button(&add_label).clicked() {
                     let t = self.new_blacklist.trim().to_string();
                     if !t.is_empty() && !self.settings.interactive_windows_blacklist.contains(&t) {
                         self.settings.interactive_windows_blacklist.push(t);
@@ -1207,7 +1439,7 @@ impl StudioApp {
                 .iter()
                 .enumerate()
             {
-                if chip_row(ui, item, &self.theme) {
+                if chip_row(ui, item, &remove_label, &self.theme) {
                     remove_bl = Some(i);
                 }
             }
@@ -1218,9 +1450,13 @@ impl StudioApp {
     }
 
     fn tab_ai_config(&mut self, ui: &mut egui::Ui) {
+        let msgs = self.messages.clone();
         section_title(
             ui,
-            "IA Unificada (OpenAI /chat/completions — Multi-Provedor com Fallback)",
+            &msgs.get(
+                "StudioAiTitle",
+                "Unified AI (OpenAI /chat/completions — Multi-Provider with Fallback)",
+            ),
             &self.theme,
         );
         let theme_copy = self.theme.clone();
@@ -1232,14 +1468,26 @@ impl StudioApp {
         let mut remove_idx: Option<usize> = None;
         let installed_snapshot = self.installed_models.clone();
         let p_status = self.provider_test_status.clone();
+        let remove_label = msgs.get("StudioCommonRemove", "Remove");
+        let test_label = msgs.get("StudioCommonTest", "Test");
+        let active_label = msgs.get("StudioCommonActive", "Active");
 
         card(ui, &theme_copy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.ai_config.enabled, "Ativar cérebro IA");
-                if ui.button("Detectar modelos Ollama").clicked() {
+                ui.checkbox(
+                    &mut self.ai_config.enabled,
+                    msgs.get("StudioAiEnable", "Enable AI brain"),
+                );
+                if ui
+                    .button(msgs.get("StudioAiDetectOllama", "Detect Ollama models"))
+                    .clicked()
+                {
                     do_test_ollama = true;
                 }
-                if ui.button("Reconectar no mascote").clicked() {
+                if ui
+                    .button(msgs.get("StudioAiReconnect", "Reconnect mascot"))
+                    .clicked()
+                {
                     do_reconnect_ollama = true;
                 }
                 if let Some(ref status) = self.ollama_test_status {
@@ -1250,26 +1498,26 @@ impl StudioApp {
             ui.horizontal_wrapped(|ui| {
                 num_field(
                     ui,
-                    "Cooldown",
+                    &msgs.get("StudioCommonCooldown", "Cooldown"),
                     egui::DragValue::new(&mut self.ai_config.cooldown_seconds)
                         .range(5..=3600)
                         .suffix(" s"),
                 );
                 num_field(
                     ui,
-                    "Timeout",
+                    &msgs.get("StudioCommonTimeout", "Timeout"),
                     egui::DragValue::new(&mut self.ai_config.ai_timeout_seconds)
                         .range(1..=60)
                         .suffix(" s"),
                 );
                 num_field(
                     ui,
-                    "Max tokens",
+                    &msgs.get("StudioAiMaxTokens", "Max tokens"),
                     egui::DragValue::new(&mut self.ai_config.ai_max_tokens).range(16..=512),
                 );
                 num_field(
                     ui,
-                    "Temperatura",
+                    &msgs.get("StudioAiTemperature", "Temperature"),
                     egui::DragValue::new(&mut self.ai_config.ai_temperature)
                         .range(0.0..=2.0)
                         .speed(0.05),
@@ -1277,22 +1525,27 @@ impl StudioApp {
             });
             ui.add_space(6.0);
             ui.label(
-                RichText::new(
-                    "Personalidade / System Prompt (opcional — use {name} para o nome do mascote):",
-                )
+                RichText::new(msgs.get(
+                    "StudioAiSystemPromptLabel",
+                    "Personality / System Prompt (optional — use {name} for mascot name):",
+                ))
                 .strong(),
             );
             styled_multiline(
                 ui,
                 &mut self.ai_config.system_prompt,
-                "Deixe vazio para usar a personalidade padrão localizada...",
+                &msgs.get(
+                    "StudioAiSystemPromptHint",
+                    "Leave empty to use the localized default personality...",
+                ),
                 4,
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "Arquivo de provedores: {}  (suporta comentários // e variáveis env:NOME_DA_VAR)",
-                    self.ai_config.ai_providers_file
+                RichText::new(msgs.format(
+                    "StudioAiProvidersFileHint",
+                    "Providers file: {0}  (supports // comments and env:VAR_NAME)",
+                    &[&self.ai_config.ai_providers_file],
                 ))
                 .size(12.0),
             );
@@ -1301,12 +1554,15 @@ impl StudioApp {
         ui.add_space(12.0);
         section_title(
             ui,
-            "Lista Ordenada de Provedores (Fallback Automático)",
+            &msgs.get(
+                "StudioAiProvidersTitle",
+                "Ordered Provider List (Automatic Fallback)",
+            ),
             &self.theme,
         );
         card(ui, &theme_copy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Adicionar preset:").strong());
+                ui.label(RichText::new(msgs.get("StudioAiAddPreset", "Add preset:")).strong());
                 if ui.button("+ Gemini (AI Studio)").clicked() {
                     self.ai_config
                         .ai_providers
@@ -1350,15 +1606,17 @@ impl StudioApp {
                                     .strong()
                                     .color(to_c32(theme_copy.primary1)),
                             );
-                            ui.checkbox(&mut provider.enabled, "Ativo");
-                            ui.label(RichText::new(provider.api_key_status_label()).size(12.0));
+                            ui.checkbox(&mut provider.enabled, &active_label);
+                            ui.label(
+                                RichText::new(provider.localized_api_key_status(&msgs)).size(12.0),
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Remover").clicked() {
+                                    if ui.button(&remove_label).clicked() {
                                         remove_idx = Some(idx);
                                     }
-                                    if ui.button("Testar").clicked() {
+                                    if ui.button(&test_label).clicked() {
                                         test_provider_idx = Some(idx);
                                     }
                                     if idx + 1 < total && ui.button("↓").clicked() {
@@ -1372,16 +1630,16 @@ impl StudioApp {
                         });
                         ui.add_space(4.0);
                         form_grid(ui, &format!("provider_grid_{idx}"), |ui| {
-                            ui.label("Nome:");
+                            ui.label(msgs.get("StudioAiProviderName", "Name:"));
                             styled_text_edit(
                                 ui,
                                 &mut provider.name,
-                                "ex: gemini, groq, ollama",
+                                &msgs.get("StudioAiProviderNameHint", "e.g.: gemini, groq, ollama"),
                                 240.0,
                             );
                             ui.end_row();
 
-                            ui.label("Base URL:");
+                            ui.label(msgs.get("StudioAiProviderBaseUrl", "Base URL:"));
                             let url_w = (ui.available_width() - 8.0).max(260.0);
                             styled_text_edit(
                                 ui,
@@ -1391,11 +1649,13 @@ impl StudioApp {
                             );
                             ui.end_row();
 
-                            ui.label("Modelo:");
+                            ui.label(msgs.get("StudioAiProviderModel", "Model:"));
                             ui.horizontal(|ui| {
                                 if provider.is_local() && !installed_snapshot.is_empty() {
                                     egui::ComboBox::from_id_salt(format!("prov_model_{idx}"))
-                                        .selected_text("Modelos...")
+                                        .selected_text(
+                                            msgs.get("StudioAiProviderModelsDropdown", "Models..."),
+                                        )
                                         .width(120.0)
                                         .show_ui(ui, |ui| {
                                             for m in &installed_snapshot {
@@ -1416,11 +1676,14 @@ impl StudioApp {
                             });
                             ui.end_row();
 
-                            ui.label("API Key (ou env:VAR):");
+                            ui.label(msgs.get("StudioAiProviderApiKey", "API Key (or env:VAR):"));
                             styled_text_edit(
                                 ui,
                                 &mut provider.api_key,
-                                "Vazio para local, ou env:GEMINI_API_KEY",
+                                &msgs.get(
+                                    "StudioAiProviderApiKeyHint",
+                                    "Empty for local, or env:GEMINI_API_KEY",
+                                ),
                                 320.0,
                             );
                             ui.end_row();
@@ -1456,33 +1719,37 @@ impl StudioApp {
         }
 
         ui.add_space(14.0);
-        section_title(ui, "Monitoramento & Balões", &self.theme);
+        section_title(
+            ui,
+            &msgs.get("StudioAiMonitorTitle", "Monitoring & Bubbles"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             ui.horizontal_wrapped(|ui| {
                 num_field(
                     ui,
-                    "Intervalo",
+                    &msgs.get("StudioCommonInterval", "Interval"),
                     egui::DragValue::new(&mut self.ai_config.monitor_interval_seconds)
                         .range(2..=60)
                         .suffix(" s"),
                 );
                 num_field(
                     ui,
-                    "Marco pausa",
+                    &msgs.get("StudioAiMilestone", "Break milestone"),
                     egui::DragValue::new(&mut self.ai_config.milestone_minutes)
                         .range(1..=240)
                         .suffix(" min"),
                 );
                 num_field(
                     ui,
-                    "Duração balão",
+                    &msgs.get("StudioAiBubbleDuration", "Bubble duration"),
                     egui::DragValue::new(&mut self.ai_config.bubble_duration_seconds)
                         .range(3..=20)
                         .suffix(" s"),
                 );
                 num_field(
                     ui,
-                    "App novo",
+                    &msgs.get("StudioAiNewApp", "New app"),
                     egui::DragValue::new(&mut self.ai_config.new_app_cooldown_seconds)
                         .range(5..=600)
                         .suffix(" s"),
@@ -1493,7 +1760,10 @@ impl StudioApp {
         ui.add_space(14.0);
         section_title(
             ui,
-            "Integrações (LoL, Mídia, Webhook, Clima, Humor & Cursor)",
+            &msgs.get(
+                "StudioAiIntegrationsTitle",
+                "Integrations (LoL, Media, Webhook, Weather, Mood & Cursor)",
+            ),
             &self.theme,
         );
         let theme_int = self.theme.clone();
@@ -1503,20 +1773,24 @@ impl StudioApp {
         card(ui, &theme_int, |ui| {
             ui.checkbox(
                 &mut self.ai_config.lol_enabled,
-                "League of Legends (Live Client API)",
+                msgs.get("StudioAiLolEnable", "League of Legends (Live Client API)"),
             );
-            labeled_edit(ui, "LoL URL:", &mut self.ai_config.lol_url);
+            labeled_edit(
+                ui,
+                &msgs.get("StudioAiLolUrl", "LoL URL:"),
+                &mut self.ai_config.lol_url,
+            );
             ui.horizontal_wrapped(|ui| {
                 num_field(
                     ui,
-                    "Poll LoL",
+                    &msgs.get("StudioAiLolPoll", "LoL poll"),
                     egui::DragValue::new(&mut self.ai_config.lol_poll_interval_seconds)
                         .range(5..=120)
                         .suffix(" s"),
                 );
                 num_field(
                     ui,
-                    "Cooldown LoL",
+                    &msgs.get("StudioAiLolCooldown", "LoL cooldown"),
                     egui::DragValue::new(&mut self.ai_config.lol_cooldown_seconds)
                         .range(15..=600)
                         .suffix(" s"),
@@ -1525,10 +1799,13 @@ impl StudioApp {
             ui.separator();
 
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.ai_config.media_enabled, "Mídia (SMTC)");
+                ui.checkbox(
+                    &mut self.ai_config.media_enabled,
+                    msgs.get("StudioAiMediaEnable", "Media (SMTC)"),
+                );
                 num_field(
                     ui,
-                    "Poll mídia",
+                    &msgs.get("StudioAiMediaPoll", "Media poll"),
                     egui::DragValue::new(&mut self.ai_config.media_poll_interval_seconds)
                         .range(5..=120)
                         .suffix(" s"),
@@ -1537,16 +1814,16 @@ impl StudioApp {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(
                     &mut self.ai_config.webhook_enabled,
-                    "Webhook local (127.0.0.1)",
+                    msgs.get("StudioAiWebhookEnable", "Local webhook (127.0.0.1)"),
                 );
                 num_field(
                     ui,
-                    "Porta",
+                    &msgs.get("StudioAiWebhookPort", "Port"),
                     egui::DragValue::new(&mut self.ai_config.webhook_port).range(0..=65535),
                 );
                 num_field(
                     ui,
-                    "Cooldown",
+                    &msgs.get("StudioCommonCooldown", "Cooldown"),
                     egui::DragValue::new(&mut self.ai_config.webhook_cooldown_seconds)
                         .range(0..=300)
                         .suffix(" s"),
@@ -1556,17 +1833,23 @@ impl StudioApp {
 
             ui.checkbox(
                 &mut self.ai_config.weather_enabled,
-                "Clima real (Open-Meteo)",
+                msgs.get("StudioAiWeatherEnable", "Real weather (Open-Meteo)"),
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label("Cidade:");
+                ui.label(msgs.get("StudioAiWeatherCity", "City:"));
                 styled_text_edit(
                     ui,
                     &mut self.weather_city_query,
-                    "Ex: São Paulo, Goiânia, Lisboa...",
+                    &msgs.get(
+                        "StudioAiWeatherCityHint",
+                        "E.g.: Sao Paulo, New York, Lisbon...",
+                    ),
                     280.0,
                 );
-                if ui.button("Buscar cidade").clicked() {
+                if ui
+                    .button(msgs.get("StudioAiWeatherSearch", "Search city"))
+                    .clicked()
+                {
                     do_city_search = true;
                 }
                 if let Some(ref st) = city_status {
@@ -1581,8 +1864,11 @@ impl StudioApp {
                             self.ai_config.weather_latitude = loc.latitude;
                             self.ai_config.weather_longitude = loc.longitude;
                             self.city_results.clear();
-                            self.city_search_status =
-                                Some(format!("Selecionado: {}", loc.display_label()));
+                            self.city_search_status = Some(msgs.format(
+                                "StudioCitySelected",
+                                "Selected: {0}",
+                                &[&loc.display_label()],
+                            ));
                         }
                     }
                 });
@@ -1590,17 +1876,17 @@ impl StudioApp {
             ui.horizontal_wrapped(|ui| {
                 num_field(
                     ui,
-                    "Latitude",
+                    &msgs.get("StudioAiWeatherLat", "Latitude"),
                     egui::DragValue::new(&mut self.ai_config.weather_latitude).speed(0.01),
                 );
                 num_field(
                     ui,
-                    "Longitude",
+                    &msgs.get("StudioAiWeatherLon", "Longitude"),
                     egui::DragValue::new(&mut self.ai_config.weather_longitude).speed(0.01),
                 );
                 num_field(
                     ui,
-                    "Poll clima",
+                    &msgs.get("StudioAiWeatherPoll", "Weather poll"),
                     egui::DragValue::new(&mut self.ai_config.weather_poll_interval_minutes)
                         .range(5..=1440)
                         .suffix(" min"),
@@ -1609,19 +1895,22 @@ impl StudioApp {
             ui.separator();
 
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.ai_config.mood_schedule_enabled, "Agenda de humor");
+                ui.checkbox(
+                    &mut self.ai_config.mood_schedule_enabled,
+                    msgs.get("StudioAiMoodEnable", "Mood schedule"),
+                );
                 ui.checkbox(
                     &mut self.ai_config.window_nudge_enabled,
-                    "Empurrar janela (pausa)",
+                    msgs.get("StudioAiNudgeEnable", "Window nudge (break)"),
                 );
                 ui.checkbox(
                     &mut self.ai_config.cursor_interaction_enabled,
-                    "Interação com cursor",
+                    msgs.get("StudioAiCursorEnable", "Cursor interaction"),
                 );
             });
             num_field(
                 ui,
-                "Cooldown cursor",
+                &msgs.get("StudioAiCursorCooldown", "Cursor cooldown"),
                 egui::DragValue::new(&mut self.ai_config.cursor_cooldown_seconds)
                     .range(3..=300)
                     .suffix(" s"),
@@ -1668,9 +1957,14 @@ impl StudioApp {
     }
 
     fn tab_mood_schedule(&mut self, ui: &mut egui::Ui) {
+        let msgs = self.messages.clone();
+        let remove_label = msgs.get("StudioCommonRemove", "Remove");
         section_title(
             ui,
-            "Agenda de Humor por Horário (mood_schedule.json)",
+            &msgs.get(
+                "StudioMoodTitle",
+                "Time-of-Day Mood Schedule (mood_schedule.json)",
+            ),
             &self.theme,
         );
         let theme_copy = self.theme.clone();
@@ -1679,7 +1973,7 @@ impl StudioApp {
         card(ui, &theme_copy, |ui| {
             ui.checkbox(
                 &mut self.ai_config.mood_schedule_enabled,
-                "Ativar agenda de humor automática",
+                msgs.get("StudioMoodEnable", "Enable automatic mood schedule"),
             );
             ui.add_space(6.0);
             for (idx, block) in self.mood_blocks.iter_mut().enumerate() {
@@ -1691,12 +1985,12 @@ impl StudioApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Bloco:");
-                            styled_text_edit(ui, &mut block.name, "NOME_DO_HUMOR", 190.0);
+                            ui.label(msgs.get("StudioMoodBlock", "Block:"));
+                            styled_text_edit(ui, &mut block.name, "CUSTOM_MOOD", 190.0);
                             let mut sh = block.start_hour as i32;
                             if num_field(
                                 ui,
-                                "De",
+                                &msgs.get("StudioMoodFrom", "From"),
                                 egui::DragValue::new(&mut sh).range(0..=23).suffix("h"),
                             ) {
                                 block.start_hour = sh as u8;
@@ -1704,22 +1998,36 @@ impl StudioApp {
                             let mut eh = block.end_hour as i32;
                             if num_field(
                                 ui,
-                                "Até",
+                                &msgs.get("StudioMoodTo", "To"),
                                 egui::DragValue::new(&mut eh).range(0..=23).suffix("h"),
                             ) {
                                 block.end_hour = eh as u8;
                             }
-                            ui.label("Anim:");
+                            ui.label(msgs.get("StudioMoodAnim", "Anim:"));
                             styled_text_edit(ui, &mut block.default_animation, "WAVE", 130.0);
-                            if ui.button("Remover").clicked() {
+                            if ui.button(&remove_label).clicked() {
                                 remove_idx = Some(idx);
                             }
                         });
-                        labeled_edit(ui, "Tom IA:", &mut block.ollama_tone_hint);
+                        labeled_edit(
+                            ui,
+                            &msgs.get("StudioMoodTone", "AI Tone:"),
+                            &mut block.ollama_tone_hint,
+                        );
                         let mut joined = block.fallback_messages.join("\n");
-                        ui.label(RichText::new("Frases offline (1 por linha):").strong());
-                        if styled_multiline(ui, &mut joined, "Digite uma frase por linha...", 2)
-                            .changed()
+                        ui.label(
+                            RichText::new(
+                                msgs.get("StudioMoodOfflineLines", "Offline phrases (1 per line):"),
+                            )
+                            .strong(),
+                        );
+                        if styled_multiline(
+                            ui,
+                            &mut joined,
+                            &msgs.get("StudioMoodOfflineHint", "Type one phrase per line..."),
+                            2,
+                        )
+                        .changed()
                         {
                             block.fallback_messages = joined
                                 .lines()
@@ -1731,7 +2039,10 @@ impl StudioApp {
                     });
                 ui.add_space(6.0);
             }
-            if ui.button("+ Adicionar bloco de humor").clicked() {
+            if ui
+                .button(msgs.get("StudioMoodAddBlock", "+ Add mood block"))
+                .clicked()
+            {
                 add_block = true;
             }
         });
@@ -1746,31 +2057,39 @@ impl StudioApp {
                 "WAVE",
                 1.0,
                 "friendly and playful",
-                vec!["Olá! Hora de um intervalo~".into()],
+                vec![msgs.get("StudioMoodDefaultLine", "Hi! Time for a quick break~")],
             ));
         }
     }
 
     fn tab_theme_designer(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Presets de Tema", &self.theme);
+        let msgs = self.messages.clone();
+        section_title(
+            ui,
+            &msgs.get("StudioThemeTitle", "Theme Presets"),
+            &self.theme,
+        );
         let theme_copy = self.theme.clone();
         card(ui, &theme_copy, |ui| {
             ui.checkbox(
                 &mut self.settings.use_custom_themed_menu,
-                "Usar Menu Estilizado (bordas arredondadas, sombra suave e cores do tema)",
+                msgs.get(
+                    "StudioThemeUseCustomMenu",
+                    "Use Styled Menu (rounded corners, soft shadow, and theme colors)",
+                ),
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for &preset in ThemePreset::all_presets() {
                     let selected = self.theme.preset == preset;
                     let pal = ThemeConfig::from_preset(preset);
-                    let btn = egui::Button::new(RichText::new(preset.display_name_pt()).color(
-                        if selected {
+                    let btn = egui::Button::new(
+                        RichText::new(preset.localized_label(&msgs)).color(if selected {
                             Color32::WHITE
                         } else {
                             to_c32(self.theme.text_color)
-                        },
-                    ))
+                        }),
+                    )
                     .fill(if selected {
                         to_c32(pal.primary1)
                     } else {
@@ -1789,23 +2108,72 @@ impl StudioApp {
             // Left: Colors & Sliders
             let theme_left = self.theme.clone();
             card(&mut cols[0], &theme_left, |ui| {
-                ui.label(RichText::new("Cores & Designer").strong());
+                ui.label(
+                    RichText::new(msgs.get("StudioThemeColorsTitle", "Colors & Designer")).strong(),
+                );
                 let mut changed = false;
-                changed |= color_row(ui, "Destaque / Borda (p1)", &mut self.theme.primary1);
-                changed |= color_row(ui, "Realce / Botão (p2)", &mut self.theme.primary2);
-                changed |= color_row(ui, "Hover suave (p3)", &mut self.theme.primary3);
-                changed |= color_row(ui, "Borda sutil (s1)", &mut self.theme.secondary1);
-                changed |= color_row(ui, "Superfície / Abas (s2)", &mut self.theme.secondary2);
-                changed |= color_row(ui, "Fundo do menu (s3)", &mut self.theme.secondary3);
-                changed |= color_row(ui, "Cor do texto", &mut self.theme.text_color);
-                changed |= color_row(ui, "Fundo de listas", &mut self.theme.list_bg);
-                changed |= color_row(ui, "Fundo do balão", &mut self.theme.bubble_bg);
-                changed |= color_row(ui, "Borda do balão", &mut self.theme.bubble_border);
-                changed |= color_row(ui, "Texto do balão", &mut self.theme.bubble_text);
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeP1", "Accent / Border (p1)"),
+                    &mut self.theme.primary1,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeP2", "Highlight / Button (p2)"),
+                    &mut self.theme.primary2,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeP3", "Soft hover (p3)"),
+                    &mut self.theme.primary3,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeS1", "Subtle border (s1)"),
+                    &mut self.theme.secondary1,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeS2", "Surface / Tabs (s2)"),
+                    &mut self.theme.secondary2,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeS3", "Menu background (s3)"),
+                    &mut self.theme.secondary3,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeText", "Text color"),
+                    &mut self.theme.text_color,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeListBg", "List background"),
+                    &mut self.theme.list_bg,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeBubbleBg", "Bubble background"),
+                    &mut self.theme.bubble_bg,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeBubbleBorder", "Bubble border"),
+                    &mut self.theme.bubble_border,
+                );
+                changed |= color_row(
+                    ui,
+                    &msgs.get("StudioThemeBubbleText", "Bubble text"),
+                    &mut self.theme.bubble_text,
+                );
 
                 let mut op = self.theme.menu_opacity as f32;
                 if ui
-                    .add(egui::Slider::new(&mut op, 160.0..=255.0).text("Opacidade do menu"))
+                    .add(
+                        egui::Slider::new(&mut op, 160.0..=255.0)
+                            .text(msgs.get("StudioThemeMenuOpacity", "Menu opacity")),
+                    )
                     .changed()
                 {
                     self.theme.menu_opacity = op.round() as u8;
@@ -1815,7 +2183,7 @@ impl StudioApp {
                     .add(
                         egui::Slider::new(&mut self.theme.corner_radius, 0.0..=20.0)
                             .suffix("px")
-                            .text("Arredondamento"),
+                            .text(msgs.get("StudioThemeCornerRadius", "Corner radius")),
                     )
                     .changed()
                 {
@@ -1825,7 +2193,7 @@ impl StudioApp {
                     .add(
                         egui::Slider::new(&mut self.theme.font_size, 11.0..=18.0)
                             .suffix("px")
-                            .text("Tamanho da fonte"),
+                            .text(msgs.get("StudioThemeFontSize", "Font size")),
                     )
                     .changed()
                 {
@@ -1839,7 +2207,9 @@ impl StudioApp {
 
             // Right: Live Preview of Menu + Speech Bubble
             card(&mut cols[1], &self.theme, |ui| {
-                ui.label(RichText::new("Prévia ao Vivo").strong());
+                ui.label(
+                    RichText::new(msgs.get("StudioThemePreviewTitle", "Live Preview")).strong(),
+                );
                 ui.add_space(6.0);
 
                 // Speech bubble preview
@@ -1851,9 +2221,11 @@ impl StudioApp {
                     .inner_margin(Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Adorei esse novo visual! ♥")
-                                .color(to_c32(self.theme.bubble_text))
-                                .size(self.theme.font_size),
+                            RichText::new(
+                                msgs.get("StudioThemePreviewBubble", "I love this new look! ♥"),
+                            )
+                            .color(to_c32(self.theme.bubble_text))
+                            .size(self.theme.font_size),
                         );
                     });
 
@@ -1874,11 +2246,31 @@ impl StudioApp {
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
                         let items = [
-                            ("Chamar outro", false, None),
-                            ("Seguir o cursor", true, None),
-                            ("Reprodução/Clonagem", false, Some(self.settings.breeding)),
-                            ("Jogar videogame", false, Some(true)),
-                            ("Configurações...", false, None),
+                            (
+                                msgs.get("StudioThemePreviewCall", "Call another"),
+                                false,
+                                None,
+                            ),
+                            (
+                                msgs.get("StudioThemePreviewFollow", "Follow cursor"),
+                                true,
+                                None,
+                            ),
+                            (
+                                msgs.get("StudioThemePreviewBreed", "Breeding/Cloning"),
+                                false,
+                                Some(self.settings.breeding),
+                            ),
+                            (
+                                msgs.get("StudioThemePreviewPlay", "Play video game"),
+                                false,
+                                Some(true),
+                            ),
+                            (
+                                msgs.get("StudioThemePreviewSettings", "Settings..."),
+                                false,
+                                None,
+                            ),
                         ];
                         for (label, hover, check) in items {
                             let row_bg = if hover {
@@ -1916,24 +2308,29 @@ impl StudioApp {
     }
 
     fn tab_stats_about(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "Estatísticas em Tempo Real", &self.theme);
+        let msgs = self.messages.clone();
+        section_title(
+            ui,
+            &msgs.get("StudioStatsTitle", "Real-Time Statistics"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             ui.columns(4, |cols| {
                 stat_box(
                     &mut cols[0],
-                    "Mascotes Ativas",
+                    &msgs.get("StudioStatsActiveMascots", "Active Mascots"),
                     &format!("{}", self.snapshot.total_mascots),
                     &self.theme,
                 );
                 stat_box(
                     &mut cols[1],
-                    "FPS",
+                    &msgs.get("StudioStatsFps", "FPS"),
                     &format!("{:.1}", self.snapshot.fps),
                     &self.theme,
                 );
                 stat_box(
                     &mut cols[2],
-                    "Webhook",
+                    &msgs.get("StudioStatsWebhook", "Webhook"),
                     &if self.snapshot.webhook_port > 0 {
                         format!(":{}", self.snapshot.webhook_port)
                     } else {
@@ -1941,33 +2338,55 @@ impl StudioApp {
                     },
                     &self.theme,
                 );
+                let state_label = if self.snapshot.paused {
+                    msgs.get("StudioStatsPaused", "Paused")
+                } else {
+                    msgs.get("StudioStatsRunning", "Running")
+                };
                 stat_box(
                     &mut cols[3],
-                    "Estado",
-                    if self.snapshot.paused {
-                        "Pausada"
-                    } else {
-                        "Rodando"
-                    },
+                    &msgs.get("StudioStatsState", "State"),
+                    &state_label,
                     &self.theme,
                 );
             });
             ui.add_space(6.0);
             ui.label(format!(
-                "Ollama: {} {}",
+                "AI: {} {}",
                 self.snapshot.ollama_status, self.snapshot.ollama_detail
             ));
-            ui.label(format!("LoL em partida: {}", self.snapshot.lol_in_game));
-            ui.label(format!("Último clima: {}", self.snapshot.last_weather));
-            ui.label(format!("Última mídia: {}", self.snapshot.last_media));
+            ui.label(msgs.format(
+                "StudioStatsLolInGame",
+                "LoL in match: {0}",
+                &[&self.snapshot.lol_in_game.to_string()],
+            ));
+            ui.label(msgs.format(
+                "StudioStatsLastWeather",
+                "Last weather: {0}",
+                &[&self.snapshot.last_weather],
+            ));
+            ui.label(msgs.format(
+                "StudioStatsLastMedia",
+                "Last media: {0}",
+                &[&self.snapshot.last_media],
+            ));
         });
 
         ui.add_space(10.0);
-        section_title(ui, "Instâncias Ativas", &self.theme);
+        section_title(
+            ui,
+            &msgs.get("StudioStatsInstancesTitle", "Active Instances"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             if self.snapshot.mascots.is_empty() {
-                ui.label("Sem conexão com a instância em execução (ou nenhuma mascote ativa).");
+                ui.label(msgs.get(
+                    "StudioStatsNoInstances",
+                    "Not connected to running instance (or no active mascot).",
+                ));
             } else {
+                let dragging_tag = msgs.get("StudioStatsDraggingTag", "[Dragging] ");
+                let caged_tag = msgs.get("StudioStatsCagedTag", "[Caged]");
                 for m in &self.snapshot.mascots {
                     ui.label(format!(
                         "#{} — {}  ({}, {})  {}{}{}",
@@ -1976,18 +2395,26 @@ impl StudioApp {
                         m.x,
                         m.y,
                         if m.transient { "[TV] " } else { "" },
-                        if m.dragging { "[Arrastando] " } else { "" },
-                        if m.caged { "[Gaiola]" } else { "" },
+                        if m.dragging {
+                            dragging_tag.as_str()
+                        } else {
+                            ""
+                        },
+                        if m.caged { caged_tag.as_str() } else { "" },
                     ));
                 }
             }
         });
 
         ui.add_space(10.0);
-        section_title(ui, "Log Recente da IA", &self.theme);
+        section_title(
+            ui,
+            &msgs.get("StudioStatsLogsTitle", "Recent AI Log"),
+            &self.theme,
+        );
         card(ui, &self.theme, |ui| {
             if self.snapshot.recent_logs.is_empty() {
-                ui.label("Nenhum evento recente ainda.");
+                ui.label(msgs.get("StudioStatsNoLogs", "No recent events yet."));
             } else {
                 for line in self.snapshot.recent_logs.iter().rev().take(12) {
                     ui.label(RichText::new(line).size(12.0));
@@ -1996,7 +2423,7 @@ impl StudioApp {
         });
 
         ui.add_space(10.0);
-        section_title(ui, "Sobre", &self.theme);
+        section_title(ui, &msgs.get("StudioStatsAboutTitle", "About"), &self.theme);
         card(ui, &self.theme, |ui| {
             ui.label(
                 RichText::new(format!(
@@ -2006,8 +2433,12 @@ impl StudioApp {
                 .strong()
                 .color(to_c32(self.theme.primary1)),
             );
-            ui.label("Reescrita nativa em Rust com Win32 Layered Windows, tiny-skia, egui, WinRT SMTC e Ollama local.");
-            ui.label(format!("Diretório base: {}", self.base_dir.display()));
+            ui.label(msgs.get(
+                "StudioStatsAboutDesc",
+                "Native Rust rewrite with Win32 Layered Windows, tiny-skia, egui, WinRT SMTC, and local/cloud AI.",
+            ));
+            let base_str = self.base_dir.display().to_string();
+            ui.label(msgs.format("StudioStatsBaseDir", "Base directory: {0}", &[&base_str]));
         });
     }
 }
@@ -2018,8 +2449,14 @@ impl eframe::App for StudioApp {
         self.apply_theme_visuals(ctx);
         let app_title = self.settings.display_app_title();
         let wanted_title = match self.mode {
-            StudioMode::TrayPanel => format!("{app_title} — Painel"),
-            StudioMode::Settings | StudioMode::Stats => format!("{app_title} — Configurações"),
+            StudioMode::TrayPanel => format!(
+                "{app_title} — {}",
+                self.messages.get("StudioPanelTitleSuffix", "Panel")
+            ),
+            StudioMode::Settings | StudioMode::Stats => format!(
+                "{app_title} — {}",
+                self.messages.get("StudioSettingsTitleSuffix", "Settings")
+            ),
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(wanted_title));
         self.poll_snapshot();
@@ -2194,7 +2631,7 @@ fn num_field(ui: &mut egui::Ui, label: &str, widget: egui::DragValue<'_>) -> boo
     changed
 }
 
-fn chip_row(ui: &mut egui::Ui, text: &str, theme: &ThemeConfig) -> bool {
+fn chip_row(ui: &mut egui::Ui, text: &str, remove_label: &str, theme: &ThemeConfig) -> bool {
     let mut remove = false;
     egui::Frame::default()
         .fill(to_c32(theme.secondary2))
@@ -2205,7 +2642,7 @@ fn chip_row(ui: &mut egui::Ui, text: &str, theme: &ThemeConfig) -> bool {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(text).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Remover").clicked() {
+                    if ui.button(remove_label).clicked() {
                         remove = true;
                     }
                 });
@@ -2284,7 +2721,7 @@ fn http_post_loopback(port: u16, path: &str, body: &str) -> bool {
     raw.contains("200 OK")
 }
 
-fn test_and_list_ollama_models(base_url: &str) -> (String, Vec<String>) {
+fn test_and_list_ollama_models(base_url: &str, messages: &AiMessages) -> (String, Vec<String>) {
     let trimmed = base_url.trim().trim_end_matches('/');
     let host_port = trimmed
         .strip_prefix("http://")
@@ -2297,25 +2734,48 @@ fn test_and_list_ollama_models(base_url: &str) -> (String, Vec<String>) {
     let addr = if let Ok(a) = host_port.parse() {
         a
     } else {
-        return (format!("Endpoint inválido: {host_port}"), Vec::new());
+        return (
+            messages.format(
+                "StudioOllamaInvalidEndpoint",
+                "Invalid endpoint: {0}",
+                &[host_port],
+            ),
+            Vec::new(),
+        );
     };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return (format!("Offline ({host_port})"), Vec::new());
+        return (
+            messages.format("StudioOllamaOffline", "Offline ({0})", &[host_port]),
+            Vec::new(),
+        );
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let req = format!("GET /api/tags HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
-        return ("Falha ao enviar request".into(), Vec::new());
+        return (
+            messages.get("StudioOllamaSendFailed", "Failed to send request"),
+            Vec::new(),
+        );
     }
     let mut raw = String::new();
     let _ = stream.read_to_string(&mut raw);
     if !raw.contains("200 OK") {
-        return ("Respondeu com status inesperado".into(), Vec::new());
+        return (
+            messages.get(
+                "StudioOllamaUnexpectedStatus",
+                "Responded with unexpected status",
+            ),
+            Vec::new(),
+        );
     }
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     let models = parse_installed_models(body);
     (
-        format!("Online! ({} modelo(s) encontrado(s))", models.len()),
+        messages.format(
+            "StudioOllamaOnlineCount",
+            "Online! ({0} model(s) found)",
+            &[&models.len().to_string()],
+        ),
         models,
     )
 }
@@ -2325,14 +2785,29 @@ fn test_openai_provider_blocking(
     max_tokens: i32,
     temperature: f32,
     timeout_secs: u64,
+    messages: &AiMessages,
 ) -> String {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => return format!("Erro runtime: {e}"),
+        Err(e) => {
+            return messages.format(
+                "StudioRuntimeError",
+                "Runtime error: {0}",
+                &[&e.to_string()],
+            );
+        }
     };
+    let sys_prompt = messages.get(
+        "StudioProviderTestSystemPrompt",
+        "Reply only in the format WAVE|Hi!",
+    );
+    let user_prompt = messages.get(
+        "StudioProviderTestUserPrompt",
+        "Say hi in one short sentence.",
+    );
     rt.block_on(async move {
         let client = OpenAiCompatibleClient::new();
         let eff_timeout = provider
@@ -2343,40 +2818,61 @@ fn test_openai_provider_blocking(
             .chat_completion(
                 provider,
                 None,
-                "Responda apenas no formato WAVE|Oi!",
-                "Diga oi em uma frase curta.",
+                &sys_prompt,
+                &user_prompt,
                 max_tokens,
                 temperature,
                 Duration::from_secs(eff_timeout),
             )
             .await
         {
-            Ok(reply) => format!("OK ({}): {}", reply.model, reply.content),
-            Err(err) => format!("Falha: {err}"),
+            Ok(reply) => messages.format(
+                "StudioProviderTestOk",
+                "OK ({0}): {1}",
+                &[&reply.model, &reply.content],
+            ),
+            Err(err) => messages.format(
+                "StudioProviderTestFail",
+                "Failed: {0}",
+                &[&err.localized(messages)],
+            ),
         }
     })
 }
 
-fn search_city_blocking(query: &str) -> Result<Vec<GeoLocation>, String> {
+fn search_city_blocking(query: &str, messages: &AiMessages) -> Result<Vec<GeoLocation>, String> {
     let url = build_geocoding_url(query);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("Erro runtime: {e}"))?;
+        .map_err(|e| {
+            messages.format(
+                "StudioRuntimeError",
+                "Runtime error: {0}",
+                &[&e.to_string()],
+            )
+        })?;
     rt.block_on(async move {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .map_err(|e| format!("Erro HTTP: {e}"))?;
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("Falha ao buscar cidade: {e}"))?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Falha ao ler resposta: {e}"))?;
+            .map_err(|e| {
+                messages.format("StudioHttpError", "HTTP error: {0}", &[&e.to_string()])
+            })?;
+        let resp = client.get(url).send().await.map_err(|e| {
+            messages.format(
+                "StudioCitySearchError",
+                "Failed to search city: {0}",
+                &[&e.to_string()],
+            )
+        })?;
+        let text = resp.text().await.map_err(|e| {
+            messages.format(
+                "StudioCityReadError",
+                "Failed to read response: {0}",
+                &[&e.to_string()],
+            )
+        })?;
         Ok(parse_geocoding_json(&text))
     })
 }

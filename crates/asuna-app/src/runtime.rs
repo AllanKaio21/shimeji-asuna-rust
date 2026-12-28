@@ -19,8 +19,8 @@ use asuna_engine::{
 };
 use asuna_integrations::WeatherSnapshot;
 use asuna_ui::{
-    prompt_sticky_note, DesktopUiHost, StudioCommand, StudioMascotRow, StudioMode, StudioSnapshot,
-    UiCommand,
+    prompt_sticky_note_localized, DesktopUiHost, StudioCommand, StudioMascotRow, StudioMode,
+    StudioSnapshot, UiCommand,
 };
 use asuna_win32::{
     is_fullscreen_window, CursorEvent, CursorInteractionController, DragProximityEvent,
@@ -139,8 +139,12 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
         Ok(c) => Arc::new(c),
         Err(err) => {
             eprintln!(
-                "ERRO: falha ao carregar XML de mascote ({}): {err}",
-                mascot_conf_dir.display()
+                "{}",
+                messages.format(
+                    "CliXmlLoadError",
+                    "ERROR: failed to load mascot XML ({0}): {1}",
+                    &[&mascot_conf_dir.display().to_string(), &err.to_string()],
+                )
             );
             return ExitCode::FAILURE;
         }
@@ -174,7 +178,14 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
                 h
             }
             Err(err) => {
-                eprintln!("ERRO: falha ao inicializar janela Win32: {err}");
+                eprintln!(
+                    "{}",
+                    messages.format(
+                        "CliWin32InitError",
+                        "ERROR: failed to initialize Win32 window: {0}",
+                        &[&err.to_string()],
+                    )
+                );
                 return ExitCode::FAILURE;
             }
         };
@@ -199,7 +210,14 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("ERRO: falha ao iniciar runtime Tokio: {err}");
+            eprintln!(
+                "{}",
+                messages.format(
+                    "CliTokioInitError",
+                    "ERROR: failed to start Tokio runtime: {0}",
+                    &[&err.to_string()],
+                )
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -604,7 +622,17 @@ pub fn run_headless_smoke(base_dir: &Path) -> ExitCode {
     let mascot_cfg = match MascotConfig::load_from_dir(&img_root.join("conf")) {
         Ok(c) => Arc::new(c),
         Err(err) => {
-            eprintln!("ERRO: falha ao carregar XML de mascote: {err}");
+            eprintln!(
+                "{}",
+                messages.format(
+                    "CliXmlLoadError",
+                    "ERROR: failed to load mascot XML ({0}): {1}",
+                    &[
+                        &img_root.join("conf").display().to_string(),
+                        &err.to_string()
+                    ],
+                )
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -619,7 +647,14 @@ pub fn run_headless_smoke(base_dir: &Path) -> ExitCode {
     let id = match mgr.spawn_mascot(Point::new(600, 200), "Fall", false) {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("ERRO: falha ao spawnar mascote: {err}");
+            eprintln!(
+                "{}",
+                messages.format(
+                    "CliSpawnError",
+                    "ERROR: failed to spawn mascot: {0}",
+                    &[&err.to_string()],
+                )
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -672,7 +707,13 @@ pub fn run_headless_smoke(base_dir: &Path) -> ExitCode {
         &messages,
     );
 
-    println!("=== Headless E2E Smoke — Shimeji-Asuna (Rust) ===");
+    println!(
+        "{}",
+        messages.get(
+            "CliSmokeHeader",
+            "=== Headless E2E Smoke — Shimeji-Asuna (Rust) ==="
+        )
+    );
     println!("Fall landing  : y={landed_y} (floor={})", work.bottom());
     println!("PlayGame TV   : spawned={tv_spawned}");
     println!("Cage release  : ok={released_ok}");
@@ -751,12 +792,18 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
         ok
     }
 
-    println!("=== Validação Completa — Shimeji-Asuna (Rust) ===");
+    let messages = AiMessages::load_from_base_dir(base_dir);
+    println!(
+        "{}",
+        messages.get(
+            "CliValHeader",
+            "=== Full Validation — Shimeji-Asuna (Rust) ==="
+        )
+    );
     let mut passed = 0usize;
 
     // [1/9] Config + i18n + Mood + StickyNote + TrashGuard
     let config = AiConfig::load_from_base_dir(base_dir);
-    let messages = AiMessages::load_from_base_dir(base_dir);
     let mood = MoodSchedule::load(
         base_dir.join(&config.mood_schedule_file),
         config.mood_schedule_enabled,
@@ -844,7 +891,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
         && eat_open_n > 0;
     if report(
         2,
-        "Sprites BGRA pré-multiplicados",
+        &messages.get("CliValSpritesLabel", "Premultiplied BGRA sprites"),
         step2_ok,
         &format!(
             "poses={} (bad={bad_sprites}), cage={cage_n}, cursor={cursor_n}, sticky={sticky_n}, mood={mood_n}, weather={weather_n}, nudge={nudge_n}, eat={eat_n}, eat_open={eat_open_n}",
@@ -1104,7 +1151,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     let step5_ok = landed && climbed && wall_grab && tv_spawned;
     if report(
         5,
-        "Física & PlayGame+TV",
+        &messages.get("CliValPhysicsLabel", "Physics & PlayGame+TV"),
         step5_ok,
         &format!(
             "landed={landed}, climbed={climbed}, wall_grab={wall_grab}, tv_spawned={tv_spawned}"
@@ -1143,9 +1190,19 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
             ui.set_theme(theme);
             ui.sync_mascots(pmgr.mascots(), work);
             let bounds = pmgr.primary_mascot().map(|m| m.bounds());
-            ui.show_bubble("Validação UI OK!", Some(3000), bounds, work, 1000);
+            ui.show_bubble(
+                &messages.get("CliValUiOk", "UI validation OK!"),
+                Some(3000),
+                bounds,
+                work,
+                1000,
+            );
             let note_ok = ui
-                .show_sticky_note("Nota de validação", bounds, work)
+                .show_sticky_note(
+                    &messages.get("CliValStickyNote", "Validation note"),
+                    bounds,
+                    work,
+                )
                 .is_some()
                 && ui.has_sticky_note()
                 && ui.active_sticky_text().is_some();
@@ -1175,7 +1232,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     let step7_ok = pointer.is_some();
     if report(
         7,
-        "Integrações Win32",
+        &messages.get("CliValWin32Label", "Win32 integrations"),
         step7_ok,
         &format!(
             "fg='{fg_title}', pointer={pointer:?}, media='{}'",
@@ -1263,7 +1320,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     };
     if report(
         8,
-        "Webhook loopback + LoL + Clima",
+        &messages.get("CliValWebhookLabel", "Loopback webhook + LoL + Weather"),
         step8_ok,
         "GET /health + POST /event + LolGameStateTracker + Open-Meteo parser",
     ) {
@@ -1278,9 +1335,14 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
         Ok(rt) => rt.block_on(async {
             let svc = LlmService::new(config.clone());
             let init = svc.initialize().await;
+            let llm_label = messages.get("CliValLlmLabel", "Live LLM (/chat/completions)");
             if !init.is_ok() {
-                let detail = format!("indisponível ({:?}): {}", init.status, init.detail);
-                report(9, "LLM ao vivo (/chat/completions)", false, &detail);
+                let detail = messages.format(
+                    "CliValLlmUnavailable",
+                    "unavailable ({0}): {1}",
+                    &[&format!("{:?}", init.status), &init.detail],
+                );
+                report(9, &llm_label, false, &detail);
                 svc.shutdown();
                 return false;
             }
@@ -1301,16 +1363,20 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
                         parsed.valid_format,
                         parsed.text
                     );
-                    report(9, "LLM ao vivo (/chat/completions)", true, &detail);
+                    report(9, &llm_label, true, &detail);
                     svc.shutdown();
                     true
                 }
                 Err(err) => {
                     report(
                         9,
-                        "LLM ao vivo (/chat/completions)",
+                        &llm_label,
                         false,
-                        &format!("erro na consulta: {err}"),
+                        &messages.format(
+                            "CliValLlmQueryErr",
+                            "query error: {0}",
+                            &[&err.to_string()],
+                        ),
                     );
                     svc.shutdown();
                     false
@@ -1319,7 +1385,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
         }),
         Err(err) => report(
             9,
-            "LLM ao vivo (/chat/completions)",
+            &messages.get("CliValLlmLabel", "Live LLM (/chat/completions)"),
             false,
             &format!("tokio error: {err}"),
         ),
@@ -1329,7 +1395,14 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     }
 
     let _ = win_api.get_work_area(true);
-    println!("=== Resultado: {passed}/9 verificações PASS ===");
+    println!(
+        "{}",
+        messages.format(
+            "CliValResult",
+            "=== Result: {0}/9 checks PASS ===",
+            &[&passed.to_string()],
+        )
+    );
     if passed == 9 {
         ExitCode::SUCCESS
     } else {
@@ -1481,7 +1554,11 @@ fn handle_ui_command(
                 &format!("Enter a quick reminder for {mascot_name} to hold:"),
             );
             let initial = ui.active_sticky_text().unwrap_or("");
-            if let Some(text) = prompt_sticky_note(&title, &prompt, initial) {
+            let ok_label = host.messages.get("DialogOk", "OK");
+            let cancel_label = host.messages.get("DialogCancel", "Cancel");
+            if let Some(text) =
+                prompt_sticky_note_localized(&title, &prompt, initial, &ok_label, &cancel_label)
+            {
                 if asuna_core::normalize_note_text(&text).is_empty() {
                     if ui.has_sticky_note() {
                         handle_ui_command(
@@ -1894,9 +1971,34 @@ fn apply_ai_action_safely(mgr: &mut MascotManager, action: AiAction) {
     if is_primary_blocked(mgr) {
         return;
     }
-    if let Some(id) = mgr.primary_mascot().map(|m| m.id) {
-        let _ = mgr.set_behavior(id, action.behavior_name());
+    let Some(m) = mgr.primary_mascot() else {
+        return;
+    };
+    let id = m.id;
+    let anchor = m.anchor;
+    let cur_beh = m.current_behavior.as_str();
+
+    // Never override behavior when climbing walls/ceilings or airborne (bubble still renders).
+    if !mgr.env().is_on_any_floor(anchor) {
+        return;
     }
+
+    // Avoid interrupting active locomotion with purely stationary idle AI replies.
+    let is_locomotion = cur_beh.starts_with("Walk")
+        || cur_beh.starts_with("Run")
+        || cur_beh.starts_with("Dash")
+        || cur_beh.starts_with("Grab")
+        || cur_beh.starts_with("Climb")
+        || cur_beh.starts_with("Jump");
+    let is_idle_action = matches!(
+        action,
+        AiAction::Wave | AiAction::Stand | AiAction::Sit | AiAction::Sleep
+    );
+    if is_locomotion && is_idle_action {
+        return;
+    }
+
+    let _ = mgr.set_behavior(id, action.behavior_name());
 }
 
 fn is_primary_caged(mgr: &MascotManager) -> bool {
@@ -1914,4 +2016,63 @@ fn is_primary_blocked(mgr: &MascotManager) -> bool {
     UNINTERRUPTABLE_BEHAVIORS
         .iter()
         .any(|b| m.current_behavior == *b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manager() -> MascotManager {
+        let img = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("img")
+            .join("Asuna");
+        let cfg = Arc::new(MascotConfig::load_from_dir(&img.join("conf")).unwrap());
+        let env = EnvironmentState::with_work_area(Rect::new(0, 0, 1920, 1040));
+        MascotManager::with_seed(cfg, img, env, 42)
+    }
+
+    #[test]
+    fn apply_ai_action_safely_preserves_locomotion_and_wall_states() {
+        let mut mgr = test_manager();
+        let id = mgr
+            .spawn_mascot(Point::new(800, 1040), "WalkAlongWorkAreaFloor", false)
+            .unwrap();
+
+        // Idle AI replies must not interrupt active walking
+        apply_ai_action_safely(&mut mgr, AiAction::Wave);
+        assert_eq!(
+            mgr.mascot(id).unwrap().current_behavior,
+            "WalkAlongWorkAreaFloor"
+        );
+        apply_ai_action_safely(&mut mgr, AiAction::Sit);
+        assert_eq!(
+            mgr.mascot(id).unwrap().current_behavior,
+            "WalkAlongWorkAreaFloor"
+        );
+
+        // Non-idle AI actions may still upgrade walking to running
+        apply_ai_action_safely(&mut mgr, AiAction::Run);
+        assert_eq!(
+            mgr.mascot(id).unwrap().current_behavior,
+            "RunAlongWorkAreaFloor"
+        );
+
+        // Idle AI reply applies normally when grounded and standing still
+        mgr.set_behavior(id, "StandUp").unwrap();
+        apply_ai_action_safely(&mut mgr, AiAction::Sit);
+        assert_eq!(mgr.mascot(id).unwrap().current_behavior, "SitDown");
+
+        // Never override behavior when mascot is on a wall
+        mgr.remove_mascot(id);
+        let wall_id = mgr
+            .spawn_mascot(Point::new(1920, 500), "HoldOntoWall", false)
+            .unwrap();
+        apply_ai_action_safely(&mut mgr, AiAction::Sit);
+        assert_eq!(
+            mgr.mascot(wall_id).unwrap().current_behavior,
+            "HoldOntoWall"
+        );
+    }
 }

@@ -170,6 +170,28 @@ impl AiMessages {
         }
         result
     }
+
+    /// Reads contiguous numbered keys (`<prefix>1`, `<prefix>2`, ...), falling back to `defaults`
+    /// for missing slots and appending any extra contiguous localized entries beyond `defaults.len()`.
+    pub fn get_indexed(&self, prefix: &str, defaults: &[&str]) -> Vec<String> {
+        let mut out = Vec::with_capacity(defaults.len());
+        for (idx, &fallback) in defaults.iter().enumerate() {
+            let key = format!("{prefix}{}", idx + 1);
+            out.push(self.get(&key, fallback));
+        }
+        let mut extra_idx = defaults.len() + 1;
+        loop {
+            let key = format!("{prefix}{extra_idx}");
+            match self.entries.get(&key) {
+                Some(val) if !val.is_empty() => {
+                    out.push(val.clone());
+                    extra_idx += 1;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
 }
 
 fn read_configured_language(settings_path: &Path) -> Option<String> {
@@ -278,5 +300,67 @@ mod tests {
         assert_eq!(msgs.get("AiLolTipJoinSeparator", "x"), " e ");
         assert_eq!(msgs.get("KeepMe", "x"), "Sim");
         assert_eq!(msgs.get("OnlyEn", "x"), "Hello");
+    }
+
+    #[test]
+    fn get_indexed_returns_localized_list_and_falls_back_cleanly() {
+        let mut map = HashMap::new();
+        map.insert("AiLocalFallback1".into(), "WAVE|One".into());
+        map.insert("AiLocalFallback3".into(), "JUMP|Three".into());
+        map.insert("AiLocalFallback4".into(), "SIT|Extra".into());
+        let msgs = AiMessages::from_map(map);
+
+        let list = msgs.get_indexed("AiLocalFallback", &["def1", "def2", "def3"]);
+        assert_eq!(list, vec!["WAVE|One", "def2", "JUMP|Three", "SIT|Extra"]);
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let en = AiMessages::load_for_language(&base, "en");
+        let pt = AiMessages::load_for_language(&base, "pt-BR");
+        assert_eq!(en.get_indexed("AiLocalFallback", &[]).len(), 5);
+        assert_eq!(pt.get_indexed("AiLocalFallback", &[]).len(), 5);
+    }
+
+    #[test]
+    fn locale_toml_files_have_identical_non_empty_keys() {
+        fn collect_keys(path: &Path) -> std::collections::BTreeMap<String, String> {
+            let raw = fs::read_to_string(path).expect("read locale TOML");
+            let val: toml::Value = toml::from_str(&raw).expect("parse locale TOML");
+            let root = val.as_table().expect("TOML root table");
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in root {
+                match v {
+                    toml::Value::String(s) => {
+                        out.insert(k.clone(), s.clone());
+                    }
+                    toml::Value::Table(sub) => {
+                        for (sk, sv) in sub {
+                            let s = sv.as_str().expect("locale entry must be string");
+                            assert!(!out.contains_key(sk), "duplicate locale key '{sk}'");
+                            out.insert(sk.clone(), s.to_string());
+                        }
+                    }
+                    other => panic!("unexpected TOML value for '{k}': {other:?}"),
+                }
+            }
+            out
+        }
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let en = collect_keys(&base.join("conf/locales/en.toml"));
+        let pt = collect_keys(&base.join("conf/locales/pt-BR.toml"));
+
+        let missing_in_pt: Vec<_> = en.keys().filter(|k| !pt.contains_key(*k)).collect();
+        let missing_in_en: Vec<_> = pt.keys().filter(|k| !en.contains_key(*k)).collect();
+        assert!(
+            missing_in_pt.is_empty(),
+            "keys missing in pt-BR.toml: {missing_in_pt:?}"
+        );
+        assert!(
+            missing_in_en.is_empty(),
+            "keys missing in en.toml: {missing_in_en:?}"
+        );
+        for (k, v) in en.iter().chain(pt.iter()) {
+            assert!(!v.is_empty(), "empty locale value for key '{k}'");
+        }
     }
 }

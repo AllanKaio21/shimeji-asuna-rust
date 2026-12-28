@@ -1429,20 +1429,25 @@ fn tick_runner(
             } => {
                 runner.active_affordance = parent_affordance.clone();
 
-                // Re-check ongoing condition for active actions
-                let still_ok = eval_condition(
-                    action.condition.as_deref(),
-                    &mut EvalContext {
-                        env,
-                        mascot: eval_view,
-                        locals: &locals,
-                        active_affordances: affordances,
-                        random_fn: rng_fn,
-                    },
-                )
-                .unwrap_or(false);
-                if !still_ok {
-                    continue;
+                // Re-check dynamic #{...} ongoing conditions (ScriptFilter.ALWAYS);
+                // ${...} conditions (ScriptFilter.ONCE) are evaluated only once in push_action.
+                if let Some(cond) = action.condition.as_deref() {
+                    if cond.trim().starts_with("#{") {
+                        let still_ok = eval_condition(
+                            Some(cond),
+                            &mut EvalContext {
+                                env,
+                                mascot: eval_view,
+                                locals: &locals,
+                                active_affordances: affordances,
+                                random_fn: rng_fn,
+                            },
+                        )
+                        .unwrap_or(false);
+                        if !still_ok {
+                            continue;
+                        }
+                    }
                 }
 
                 // Embedded instant / specialized actions
@@ -1890,6 +1895,47 @@ fn tick_runner(
                             return;
                         }
                         _ => {}
+                    }
+                }
+
+                // Track moving activeIE borders like Java's BorderedAction.tick() (`border.move(anchor)`).
+                if action.border_type != BorderType::None
+                    && env.active_ie.visible
+                    && (env.active_ie.dleft != 0 || env.active_ie.dtop != 0)
+                {
+                    let prev_ie = Rect::new(
+                        env.active_ie.rect.x - env.active_ie.dleft,
+                        env.active_ie.rect.y - env.active_ie.dtop,
+                        env.active_ie.rect.width,
+                        env.active_ie.rect.height,
+                    );
+                    let on_prev_ie_border = match action.border_type {
+                        BorderType::Floor => {
+                            !env.is_on_floor(*anchor)
+                                && anchor.y == prev_ie.y
+                                && anchor.x >= prev_ie.x
+                                && anchor.x <= prev_ie.right()
+                        }
+                        BorderType::Ceiling => {
+                            !env.is_on_ceiling(*anchor)
+                                && anchor.y == prev_ie.bottom()
+                                && anchor.x >= prev_ie.x
+                                && anchor.x <= prev_ie.right()
+                        }
+                        BorderType::Wall => {
+                            !env.is_on_work_left(*anchor)
+                                && !env.is_on_work_right(*anchor)
+                                && anchor.y >= prev_ie.y
+                                && anchor.y <= prev_ie.bottom()
+                                && (anchor.x == prev_ie.x || anchor.x == prev_ie.right())
+                        }
+                        BorderType::None => false,
+                    };
+                    if on_prev_ie_border {
+                        anchor.x = (anchor.x + env.active_ie.dleft)
+                            .clamp(env.work_area.x, env.work_area.right());
+                        anchor.y = (anchor.y + env.active_ie.dtop)
+                            .clamp(env.work_area.y, env.work_area.bottom());
                     }
                 }
 
@@ -2437,6 +2483,171 @@ mod tests {
         assert!(
             mgr.mascots().iter().filter(|m| !m.transient).count() >= 2,
             "manual test of Mysterious Shadow should spawn once even when breeding=false"
+        );
+    }
+
+    #[test]
+    fn fall_from_wall_and_ceiling_detach_cleanly_without_edge_trap() {
+        let mut mgr = load_manager(101);
+        let wall_id = mgr
+            .spawn_mascot_internal(Point::new(1920, 500), "FallFromWall", false, true, true)
+            .unwrap();
+
+        for t in 0..120u64 {
+            mgr.tick(t * 40);
+            let m = mgr.mascot(wall_id).unwrap();
+            if m.anchor.y >= 1040 {
+                break;
+            }
+        }
+        let m = mgr.mascot(wall_id).unwrap();
+        assert_eq!(m.anchor, Point::new(1919, 1040));
+        assert!(
+            !mgr.env().is_on_work_right(m.anchor),
+            "1px offset from right wall must detach cleanly with exact border check"
+        );
+        assert!(mgr.env().is_on_floor(m.anchor));
+
+        let ceil_id = mgr
+            .spawn_mascot_internal(Point::new(500, 0), "FallFromCeiling", false, false, true)
+            .unwrap();
+        for t in 0..5u64 {
+            mgr.tick(10_000 + t * 40);
+            if mgr.mascot(ceil_id).unwrap().anchor.y > 0 {
+                break;
+            }
+        }
+        let c = mgr.mascot(ceil_id).unwrap();
+        assert!(c.anchor.y > 0);
+        assert!(
+            !mgr.env().is_on_ceiling(c.anchor),
+            "1px offset from ceiling must detach cleanly with exact border check"
+        );
+    }
+
+    #[test]
+    fn once_condition_is_not_re_evaluated_every_tick() {
+        let actions_xml = r##"
+            <Mascot>
+              <ActionList>
+                <Action Name="OnceAct" Type="Stay" Duration="20" Condition="${mascot.anchor.x &lt; 600}">
+                  <Animation><Pose Image="/shime1.png" ImageAnchor="64,128" Velocity="0,0" Duration="20" /></Animation>
+                </Action>
+                <Action Name="DynAct" Type="Stay" Duration="20" Condition="#{mascot.anchor.x &lt; 600}">
+                  <Animation><Pose Image="/shime1.png" ImageAnchor="64,128" Velocity="0,0" Duration="20" /></Animation>
+                </Action>
+                <Action Name="FallbackAct" Type="Stay" Duration="20">
+                  <Animation><Pose Image="/shime1.png" ImageAnchor="64,128" Velocity="0,0" Duration="20" /></Animation>
+                </Action>
+              </ActionList>
+            </Mascot>"##;
+        let behaviors_xml = r#"
+            <Mascot>
+              <BehaviorList>
+                <Behavior Name="OnceBeh" Action="OnceAct" Frequency="0" />
+                <Behavior Name="DynBeh" Action="DynAct" Frequency="0" />
+                <Behavior Name="StandUp" Action="FallbackAct" Frequency="100" />
+              </BehaviorList>
+            </Mascot>"#;
+        let cfg = Arc::new(MascotConfig::parse(actions_xml, behaviors_xml).unwrap());
+        let env = EnvironmentState::with_work_area(Rect::new(0, 0, 1920, 1040));
+        let mut mgr = MascotManager::with_seed(cfg, asuna_img_dir(), env, 7);
+
+        let id1 = mgr
+            .spawn_mascot(Point::new(500, 1040), "OnceBeh", false)
+            .unwrap();
+        let id2 = mgr
+            .spawn_mascot(Point::new(500, 1040), "DynBeh", false)
+            .unwrap();
+        mgr.tick(0);
+        assert_eq!(mgr.mascot(id1).unwrap().current_behavior, "OnceBeh");
+        assert_eq!(mgr.mascot(id2).unwrap().current_behavior, "DynBeh");
+
+        // Move both past x=600 so the condition becomes false mid-action
+        for m in &mut mgr.mascots {
+            m.anchor.x = 700;
+        }
+        mgr.tick(40);
+        assert_eq!(
+            mgr.mascot(id1).unwrap().current_behavior,
+            "OnceBeh",
+            "${{...}} condition must only be evaluated once at start"
+        );
+        assert_eq!(
+            mgr.mascot(id2).unwrap().current_behavior,
+            "StandUp",
+            "#{{...}} condition must be re-evaluated every tick"
+        );
+    }
+
+    #[test]
+    fn bordered_action_tracks_moving_active_ie_window() {
+        let mut mgr = load_manager(103);
+        mgr.env_mut()
+            .update_active_window(Some(Rect::new(400, 500, 600, 400)));
+        let id = mgr
+            .spawn_mascot(Point::new(600, 500), "StandUp", false)
+            .unwrap();
+
+        mgr.tick(0);
+        assert_eq!(mgr.mascot(id).unwrap().anchor, Point::new(600, 500));
+        assert_eq!(mgr.mascot(id).unwrap().current_behavior, "StandUp");
+
+        mgr.env_mut()
+            .update_active_window(Some(Rect::new(420, 510, 600, 400)));
+        mgr.tick(40);
+        let m = mgr.mascot(id).unwrap();
+        assert_eq!(m.anchor, Point::new(620, 510));
+        assert_eq!(m.current_behavior, "StandUp");
+    }
+
+    #[test]
+    fn autonomous_floor_simulation_walks_across_screen_without_edge_trap() {
+        let mut mgr = load_manager(2026);
+        let policy = BehaviorPolicy {
+            breeding: false,
+            ..BehaviorPolicy::default()
+        };
+        mgr.set_policy(policy);
+        let id = mgr
+            .spawn_mascot(Point::new(960, 1040), "StandUp", false)
+            .unwrap();
+
+        let mut min_x = 960;
+        let mut max_x = 960;
+        let mut ticks_away_from_walls = 0usize;
+        let mut saw_wall = false;
+        let mut left_wall_after_touching = false;
+
+        for t in 0..4000u64 {
+            mgr.tick(t * 40);
+            let m = mgr.mascot(id).unwrap();
+            min_x = min_x.min(m.anchor.x);
+            max_x = max_x.max(m.anchor.x);
+            let on_wall =
+                mgr.env().is_on_work_left(m.anchor) || mgr.env().is_on_work_right(m.anchor);
+            if on_wall {
+                saw_wall = true;
+            } else {
+                ticks_away_from_walls += 1;
+                if saw_wall && m.anchor.x > 10 && m.anchor.x < 1910 {
+                    left_wall_after_touching = true;
+                }
+            }
+        }
+
+        let span = max_x - min_x;
+        assert!(
+            span >= 400,
+            "expected autonomous horizontal span >= 400px over 4000 ticks, got {span} (min={min_x}, max={max_x})"
+        );
+        assert!(
+            ticks_away_from_walls > 500,
+            "mascot spent too few ticks off the side walls: {ticks_away_from_walls}"
+        );
+        assert!(
+            !saw_wall || left_wall_after_touching,
+            "mascot touched a wall and never detached back toward the interior"
         );
     }
 }

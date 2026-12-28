@@ -38,12 +38,24 @@ impl ScalingFilter {
         }
     }
 
-    pub fn display_name_pt(self) -> &'static str {
+    pub const fn label_key(self) -> &'static str {
         match self {
-            Self::Nearest => "Vizinho mais próximo",
-            Self::Bicubic => "Filtro bicúbico",
-            Self::Hqx => "Filtro hqx (nítido)",
+            Self::Nearest => "FilterNearest",
+            Self::Bicubic => "FilterBicubic",
+            Self::Hqx => "FilterHqx",
         }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Nearest => "Nearest neighbor",
+            Self::Bicubic => "Bicubic filter",
+            Self::Hqx => "hqx filter (crisp)",
+        }
+    }
+
+    pub fn localized_label(self, messages: &crate::AiMessages) -> String {
+        messages.get(self.label_key(), self.display_name())
     }
 }
 

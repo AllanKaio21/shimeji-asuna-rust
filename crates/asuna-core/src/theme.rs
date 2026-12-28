@@ -98,15 +98,30 @@ impl ThemePreset {
         }
     }
 
-    pub const fn display_name_pt(self) -> &'static str {
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::AsunaCrimson => "ThemeAsunaCrimson",
+            Self::SakuraKawaii => "ThemeSakuraKawaii",
+            Self::AincradSunset => "ThemeAincradSunset",
+            Self::MidnightSao => "ThemeMidnightSao",
+            Self::ClassicNimrod => "ThemeClassicNimrod",
+            Self::Custom => "ThemeCustom",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
         match self {
             Self::AsunaCrimson => "Asuna Crimson & Cream",
             Self::SakuraKawaii => "Sakura Kawaii",
             Self::AincradSunset => "Aincrad Sunset",
-            Self::MidnightSao => "Midnight SAO (Escuro)",
-            Self::ClassicNimrod => "Shimeji Clássico",
-            Self::Custom => "Personalizado",
+            Self::MidnightSao => "Midnight SAO (Dark)",
+            Self::ClassicNimrod => "Classic Shimeji",
+            Self::Custom => "Custom",
         }
+    }
+
+    pub fn localized_label(self, messages: &crate::AiMessages) -> String {
+        messages.get(self.label_key(), self.display_name())
     }
 
     pub const fn all_presets() -> &'static [ThemePreset] {

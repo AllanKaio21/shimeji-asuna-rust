@@ -25,7 +25,7 @@ pub use error::UiError;
 pub use host::DesktopUiHost;
 pub use layered_window::{LayeredWindow, WindowRole};
 pub use menu::{build_context_menu, MenuEntry, MenuModel, UiCommand};
-pub use note_dialog::prompt_sticky_note;
+pub use note_dialog::{prompt_sticky_note, prompt_sticky_note_localized};
 pub use overlay::{
     compute_bubble_placement, compute_sticky_note_placement, BubblePlacement, SpeechBubbleState,
     StickyNoteState,

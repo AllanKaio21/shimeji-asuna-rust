@@ -169,17 +169,31 @@ impl AiProviderConfig {
         Some(raw.to_string())
     }
 
-    /// Returns a safe status label for UI/diagnostics without exposing secret key values.
-    pub fn api_key_status_label(&self) -> &'static str {
+    /// Returns the translation key for this provider's API key status label.
+    pub fn api_key_status_key(&self) -> &'static str {
         let raw = self.api_key.trim();
         if raw.is_empty() {
-            return "sem chave (local)";
+            return "AiKeyStatusLocal";
         }
         if self.resolve_api_key().is_some() {
-            "chave configurada"
+            "AiKeyStatusConfigured"
         } else {
-            "env var ausente"
+            "AiKeyStatusMissingEnv"
         }
+    }
+
+    /// Returns a safe English status label for UI/diagnostics without exposing secret key values.
+    pub fn api_key_status_label(&self) -> &'static str {
+        match self.api_key_status_key() {
+            "AiKeyStatusLocal" => "no key (local)",
+            "AiKeyStatusConfigured" => "key configured",
+            _ => "missing env var",
+        }
+    }
+
+    /// Returns a localized API key status label without exposing secret key values.
+    pub fn localized_api_key_status(&self, messages: &crate::AiMessages) -> String {
+        messages.get(self.api_key_status_key(), self.api_key_status_label())
     }
 
     /// Extracts the scheme+host(+port) origin from `base_url` (e.g. `http://localhost:11434`).
