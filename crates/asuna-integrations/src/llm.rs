@@ -1,9 +1,7 @@
 //! Unified OpenAI-compatible (`/chat/completions`) async HTTP client and multi-provider
-//! fallback service supporting Ollama (local), Google AI Studio (Gemini / Gemma 3),
-//! OpenRouter, Groq, Cerebras, or any other OpenAI-compatible endpoint.
+//! fallback service with per-provider circuit breaker pauses and local phrase recovery.
 
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,10 +12,9 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::error::IntegrationError;
-use crate::ollama::{find_ollama_executable, parse_installed_models, pick_best_available_model};
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Default pause duration (seconds) applied to a provider after HTTP 429 or 503.
+pub const DEFAULT_PROVIDER_CIRCUIT_BREAKER_SECS: u64 = 60;
 
 /// Built-in English fallback phrases (`ACTION|PHRASE`) returned when every configured provider fails.
 pub const DEFAULT_LOCAL_FALLBACK_PHRASES: &[&str] = &[
@@ -69,6 +66,29 @@ impl ProviderError {
             Self::EmptyResponse => messages.get("AiErrEmptyResponse", "empty model response"),
         }
     }
+
+    /// Short, stable reason token used in discrete transition logs.
+    pub fn short_reason(&self) -> String {
+        match self {
+            Self::Disabled => "disabled".into(),
+            Self::MissingApiKey => "missing API key".into(),
+            Self::RateLimited(_) => "HTTP 429".into(),
+            Self::Unauthorized(_) => "HTTP 401/403".into(),
+            Self::HttpStatus { status, .. } => format!("HTTP {status}"),
+            Self::Network(_) => "network error".into(),
+            Self::Timeout(_) => "timeout".into(),
+            Self::InvalidResponse(_) => "invalid JSON".into(),
+            Self::EmptyResponse => "empty response".into(),
+        }
+    }
+
+    /// Returns `true` when this error should temporarily pause the provider (HTTP 429 / 503).
+    pub fn trips_circuit_breaker(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited(_) | Self::HttpStatus { status: 503, .. }
+        )
+    }
 }
 
 impl std::fmt::Display for ProviderError {
@@ -112,7 +132,6 @@ pub struct LlmInitResult {
     pub active_provider: Option<String>,
     pub active_model: Option<String>,
     pub detail: String,
-    pub started_local_server: bool,
 }
 
 impl LlmInitResult {
@@ -154,7 +173,6 @@ impl OpenAiCompatibleClient {
     pub async fn chat_completion(
         &self,
         provider: &AiProviderConfig,
-        model_override: Option<&str>,
         system_prompt: &str,
         user_message: &str,
         max_tokens: i32,
@@ -168,11 +186,7 @@ impl OpenAiCompatibleClient {
         // Avoid Windows IPv6 ::1 fallback delay (~2s per call) when targeting local HTTP services.
         let url = normalize_loopback_url(raw_url);
 
-        let model = model_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| provider.model.trim())
-            .to_string();
+        let model = provider.model.trim().to_string();
 
         let payload = json!({
             "model": model,
@@ -218,6 +232,10 @@ impl OpenAiCompatibleClient {
             });
         }
 
+        if serde_json::from_str::<Value>(&body).is_err() {
+            return Err(ProviderError::InvalidResponse("invalid JSON body".into()));
+        }
+
         let Some(content) = extract_openai_content(&body) else {
             return Err(ProviderError::EmptyResponse);
         };
@@ -229,62 +247,68 @@ impl OpenAiCompatibleClient {
             from_fallback: false,
         })
     }
-
-    /// Queries `<origin>/api/tags` when checking a local Ollama server.
-    pub async fn get_text(&self, url: &str, timeout: Duration) -> Option<String> {
-        let resp = self.http.get(url).timeout(timeout).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.text().await.ok()
-    }
-
-    /// Sends a lightweight JSON `POST` and drains the body (used for local Ollama warm-up).
-    pub async fn post_json_silent(&self, url: &str, body: &Value, timeout: Duration) {
-        if let Ok(resp) = self.http.post(url).timeout(timeout).json(body).send().await {
-            let _ = resp.text().await;
-        }
-    }
 }
 
-/// Multi-provider async LLM service enforcing cooldown, ordered fallback, and local phrase recovery.
+/// Multi-provider async LLM service enforcing cooldown, ordered fallback, per-provider
+/// circuit breaker pauses (HTTP 429 / 503), and local phrase recovery.
 pub struct LlmService {
     config: AiConfig,
     client: OpenAiCompatibleClient,
-    model_overrides: Mutex<Vec<(String, String)>>,
+    paused_until: Mutex<HashMap<String, Instant>>,
+    circuit_breaker_duration: Duration,
     active_provider: Mutex<String>,
     active_model: Mutex<String>,
     ready: AtomicBool,
-    started_by_shimeji: AtomicBool,
     last_error: Mutex<String>,
     last_call_ms: AtomicU64,
     fallback_cursor: AtomicU64,
-    child_process: Mutex<Option<Child>>,
 }
 
 impl LlmService {
-    /// Creates a new [`LlmService`] from the unified [`AiConfig`].
+    /// Creates a new [`LlmService`] from the unified [`AiConfig`] using the default
+    /// [`DEFAULT_PROVIDER_CIRCUIT_BREAKER_SECS`] pause duration.
     pub fn new(config: AiConfig) -> Self {
+        Self::with_circuit_breaker(
+            config,
+            Duration::from_secs(DEFAULT_PROVIDER_CIRCUIT_BREAKER_SECS),
+        )
+    }
+
+    /// Creates a new [`LlmService`] with a custom per-provider circuit breaker duration.
+    pub fn with_circuit_breaker(config: AiConfig, circuit_breaker_duration: Duration) -> Self {
         let first_enabled = config.ai_providers.iter().find(|p| p.enabled);
         let init_provider = first_enabled
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "none".into());
-        let init_model = first_enabled
-            .map(|p| p.model.clone())
-            .unwrap_or_else(|| config.model.clone());
+        let init_model = first_enabled.map(|p| p.model.clone()).unwrap_or_default();
 
         Self {
             config,
             client: OpenAiCompatibleClient::new(),
-            model_overrides: Mutex::new(Vec::new()),
+            paused_until: Mutex::new(HashMap::new()),
+            circuit_breaker_duration,
             active_provider: Mutex::new(init_provider),
             active_model: Mutex::new(init_model),
             ready: AtomicBool::new(false),
-            started_by_shimeji: AtomicBool::new(false),
             last_error: Mutex::new(String::new()),
             last_call_ms: AtomicU64::new(0),
             fallback_cursor: AtomicU64::new(0),
-            child_process: Mutex::new(None),
+        }
+    }
+
+    /// Returns the remaining pause duration for a provider slot if it is currently tripped,
+    /// automatically pruning expired entries.
+    pub fn paused_remaining(&self, idx: usize, provider: &AiProviderConfig) -> Option<Duration> {
+        let key = provider_slot_key(idx, provider);
+        let now = Instant::now();
+        let mut map = self.paused_until.lock().ok()?;
+        match map.get(&key).copied() {
+            Some(until) if until > now => Some(until.duration_since(now)),
+            Some(_) => {
+                map.remove(&key);
+                None
+            }
+            None => None,
         }
     }
 
@@ -307,7 +331,7 @@ impl LlmService {
         self.active_model
             .lock()
             .map(|s| s.clone())
-            .unwrap_or_else(|_| self.config.model.clone())
+            .unwrap_or_default()
     }
 
     pub fn last_error(&self) -> String {
@@ -317,8 +341,13 @@ impl LlmService {
             .unwrap_or_default()
     }
 
-    /// Validates enabled providers, auto-starting a local Ollama server only if needed.
+    /// Validates enabled OpenAI-compatible providers in memory without spawning any local server.
+    /// Clears previous circuit breaker pauses so manual reconnects retry cleanly.
     pub async fn initialize(&self) -> LlmInitResult {
+        if let Ok(mut map) = self.paused_until.lock() {
+            map.clear();
+        }
+
         if !self.config.enabled {
             self.ready.store(false, Ordering::SeqCst);
             self.set_error("AI disabled in settings");
@@ -327,7 +356,6 @@ impl LlmService {
                 active_provider: None,
                 active_model: None,
                 detail: self.last_error(),
-                started_local_server: false,
             };
         }
 
@@ -346,25 +374,15 @@ impl LlmService {
                 active_provider: None,
                 active_model: None,
                 detail: self.last_error(),
-                started_local_server: false,
             };
         }
 
-        let mut started_local = false;
         let mut ready_candidates: Vec<(String, String)> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
 
         for p in &enabled {
-            if p.is_local() && p.base_url.to_ascii_lowercase().contains("11434") {
-                match self.prepare_local_ollama(p, &mut started_local).await {
-                    Ok(chosen_model) => {
-                        self.set_model_override(&p.name, &chosen_model);
-                        ready_candidates.push((p.name.clone(), chosen_model));
-                    }
-                    Err(err) => {
-                        errors.push(format!("{}: {err}", p.name));
-                    }
-                }
+            if p.base_url.trim().is_empty() || p.model.trim().is_empty() {
+                errors.push(format!("{}: missing base_url or model", p.name));
             } else if p.api_key.trim().is_empty() || p.resolve_api_key().is_some() {
                 ready_candidates.push((p.name.clone(), p.model.clone()));
             } else {
@@ -386,7 +404,6 @@ impl LlmService {
                 active_provider: Some(first_name.clone()),
                 active_model: Some(first_model.clone()),
                 detail: format!("Ready: {summary}"),
-                started_local_server: started_local,
             };
         }
 
@@ -402,37 +419,63 @@ impl LlmService {
             active_provider: None,
             active_model: None,
             detail,
-            started_local_server: started_local,
         }
     }
 
-    /// Tries every enabled provider in configured order, falling through on network error,
-    /// timeout, HTTP 429, or any non-2xx/empty response.
+    /// Tries every enabled provider in configured order, skipping temporarily paused providers
+    /// and falling through on network error, timeout, HTTP 429, HTTP 5xx, invalid JSON, or empty
+    /// response. Providers returning HTTP 429 or 503 are paused for `circuit_breaker_duration`.
     pub async fn ask(
         &self,
         system_prompt: &str,
         user_message: &str,
     ) -> Result<LlmReply, IntegrationError> {
         if !self.config.enabled {
-            return Err(IntegrationError::OllamaUnavailable(
+            return Err(IntegrationError::AiUnavailable(
                 "AI disabled in settings".into(),
             ));
         }
 
-        let enabled: Vec<&AiProviderConfig> = self
+        let enabled: Vec<(usize, &AiProviderConfig)> = self
             .config
             .ai_providers
             .iter()
-            .filter(|p| p.enabled)
+            .enumerate()
+            .filter(|(_, p)| p.enabled)
             .collect();
         if enabled.is_empty() {
             return Err(IntegrationError::NoEnabledProviders);
         }
 
+        let labels: Vec<String> = enabled
+            .iter()
+            .map(|(_, p)| {
+                let duplicate = enabled
+                    .iter()
+                    .filter(|(_, other)| other.name == p.name)
+                    .count()
+                    > 1;
+                provider_display_label(p, duplicate)
+            })
+            .collect();
+
         let mut failures = Vec::new();
 
-        for provider in enabled {
-            let model_override = self.get_model_override(&provider.name);
+        for (pos, (idx, provider)) in enabled.iter().enumerate() {
+            let slot_key = provider_slot_key(*idx, provider);
+            let cur_label = &labels[pos];
+            let next_label = labels
+                .get(pos + 1)
+                .map(String::as_str)
+                .unwrap_or("local-fallback");
+
+            if let Some(rem) = self.paused_remaining(*idx, provider) {
+                let rem_secs = rem.as_secs().max(1);
+                info!("[AI] {cur_label} paused ({rem_secs}s left) -> skipping to {next_label}");
+                failures.push(format!("{cur_label}: paused ({rem_secs}s left)"));
+                continue;
+            }
+
             let timeout = Duration::from_secs(
                 provider
                     .timeout_seconds
@@ -443,7 +486,6 @@ impl LlmService {
                 .client
                 .chat_completion(
                     provider,
-                    model_override.as_deref(),
                     system_prompt,
                     user_message,
                     self.config.ai_max_tokens,
@@ -453,19 +495,21 @@ impl LlmService {
                 .await
             {
                 Ok(reply) => {
+                    self.clear_pause(&slot_key);
                     self.set_active(&reply.provider_name, &reply.model);
                     self.ready.store(true, Ordering::SeqCst);
                     self.set_error("");
                     return Ok(reply);
                 }
                 Err(err) => {
+                    if err.trips_circuit_breaker() {
+                        self.record_pause(&slot_key);
+                    }
                     warn!(
-                        provider = %provider.name,
-                        model = %model_override.as_deref().unwrap_or(&provider.model),
-                        error = %err,
-                        "AI provider failed; trying next provider in fallback chain"
+                        "[AI] {cur_label} failed ({}) -> skipping to {next_label}",
+                        err.short_reason()
                     );
-                    failures.push(format!("{}: {err}", provider.name));
+                    failures.push(format!("{cur_label}: {err}"));
                 }
             }
         }
@@ -520,121 +564,6 @@ impl LlmService {
         phrases[idx % phrases.len()].clone()
     }
 
-    /// Stops any local `ollama serve` process started by this service.
-    pub fn shutdown(&self) {
-        if !self.started_by_shimeji.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        if let Ok(mut slot) = self.child_process.lock() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
-    async fn prepare_local_ollama(
-        &self,
-        provider: &AiProviderConfig,
-        started_local: &mut bool,
-    ) -> Result<String, String> {
-        let origin = provider
-            .origin_url()
-            .map(|u| normalize_loopback_url(&u))
-            .unwrap_or_else(|| "http://127.0.0.1:11434".into());
-        let tags_url = format!("{origin}/api/tags");
-
-        let mut tags_json = self
-            .client
-            .get_text(&tags_url, Duration::from_millis(1800))
-            .await;
-
-        if tags_json.is_none() {
-            let Some(exe) = find_ollama_executable() else {
-                return Err("Ollama not found".into());
-            };
-            if !self.start_ollama_process(&exe) {
-                return Err("failed to start ollama serve".into());
-            }
-            *started_local = true;
-
-            let timeout = Duration::from_secs(self.config.startup_timeout_seconds.max(1) as u64);
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline && tags_json.is_none() {
-                tokio::time::sleep(Duration::from_millis(450)).await;
-                tags_json = self
-                    .client
-                    .get_text(&tags_url, Duration::from_millis(1500))
-                    .await;
-            }
-        }
-
-        let Some(body) = tags_json else {
-            return Err(format!("Ollama offline at {origin}"));
-        };
-
-        let installed = parse_installed_models(&body);
-        let chosen = if let Some(best) = pick_best_available_model(&provider.model, &installed) {
-            if !best.eq_ignore_ascii_case(provider.model.trim()) {
-                info!(
-                    requested = %provider.model,
-                    selected = %best,
-                    "Configured Ollama model not found; auto-selecting installed model"
-                );
-            }
-            best
-        } else if installed.is_empty() {
-            return Err(format!("no models installed (e.g. {})", provider.model));
-        } else {
-            provider.model.clone()
-        };
-
-        // Warm up via /v1/chat/completions directly so Ollama keeps the exact same
-        // context runner loaded and real replies stay sub-second (~250ms vs >5s reload).
-        let warm_url = format!("{origin}/v1/chat/completions");
-        let warm_body = json!({
-            "model": chosen,
-            "messages": [{ "role": "user", "content": "ok" }],
-            "max_tokens": 1,
-            "temperature": 0.0,
-        });
-        self.client
-            .post_json_silent(&warm_url, &warm_body, Duration::from_secs(30))
-            .await;
-
-        Ok(chosen)
-    }
-
-    fn start_ollama_process(&self, executable: &PathBuf) -> bool {
-        let mut cmd = Command::new(executable);
-        cmd.arg("serve")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env("OLLAMA_NUM_PARALLEL", "1");
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        match cmd.spawn() {
-            Ok(child) => {
-                if let Ok(mut slot) = self.child_process.lock() {
-                    *slot = Some(child);
-                }
-                self.started_by_shimeji.store(true, Ordering::SeqCst);
-                info!(exe = %executable.display(), "Started ollama serve in background");
-                true
-            }
-            Err(err) => {
-                warn!(%err, "Failed to start ollama serve");
-                false
-            }
-        }
-    }
-
     fn set_active(&self, provider: &str, model: &str) {
         if let Ok(mut p) = self.active_provider.lock() {
             *p = provider.to_string();
@@ -644,22 +573,22 @@ impl LlmService {
         }
     }
 
-    fn set_model_override(&self, provider_name: &str, model: &str) {
-        if let Ok(mut map) = self.model_overrides.lock() {
-            if let Some((_, slot)) = map.iter_mut().find(|(n, _)| n == provider_name) {
-                *slot = model.to_string();
-            } else {
-                map.push((provider_name.to_string(), model.to_string()));
-            }
+    fn record_pause(&self, slot_key: &str) {
+        if self.circuit_breaker_duration.is_zero() {
+            return;
+        }
+        if let Ok(mut map) = self.paused_until.lock() {
+            map.insert(
+                slot_key.to_string(),
+                Instant::now() + self.circuit_breaker_duration,
+            );
         }
     }
 
-    fn get_model_override(&self, provider_name: &str) -> Option<String> {
-        self.model_overrides.lock().ok().and_then(|map| {
-            map.iter()
-                .find(|(n, _)| n == provider_name)
-                .map(|(_, m)| m.clone())
-        })
+    fn clear_pause(&self, slot_key: &str) {
+        if let Ok(mut map) = self.paused_until.lock() {
+            map.remove(slot_key);
+        }
     }
 
     fn set_error(&self, msg: &str) {
@@ -667,12 +596,6 @@ impl LlmService {
             slot.clear();
             slot.push_str(msg);
         }
-    }
-}
-
-impl Drop for LlmService {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 
@@ -711,6 +634,18 @@ pub fn extract_openai_content(json_text: &str) -> Option<String> {
     }
 
     None
+}
+
+fn provider_slot_key(idx: usize, provider: &AiProviderConfig) -> String {
+    format!("{idx}:{}|{}", provider.name, provider.model)
+}
+
+fn provider_display_label(provider: &AiProviderConfig, duplicate_name: bool) -> String {
+    if duplicate_name {
+        format!("{} ({})", provider.name, provider.model)
+    } else {
+        provider.name.clone()
+    }
 }
 
 fn normalize_loopback_url(url: &str) -> String {
@@ -821,7 +756,7 @@ mod tests {
             timeout_seconds: None,
         };
         let r1 = client
-            .chat_completion(&no_key, None, "SYS", "USR", 45, 0.8, Duration::from_secs(3))
+            .chat_completion(&no_key, "SYS", "USR", 45, 0.8, Duration::from_secs(3))
             .await
             .expect("ok without key");
         assert_eq!(r1.content, "WAVE|Olá!");
@@ -838,15 +773,7 @@ mod tests {
             ..no_key
         };
         let _ = client
-            .chat_completion(
-                &with_key,
-                None,
-                "SYS",
-                "USR",
-                45,
-                0.8,
-                Duration::from_secs(3),
-            )
+            .chat_completion(&with_key, "SYS", "USR", 45, 0.8, Duration::from_secs(3))
             .await
             .expect("ok with key");
         assert_eq!(
@@ -1007,5 +934,343 @@ mod tests {
         assert!(reply.from_fallback);
         assert_eq!(reply.provider_name, "local-fallback");
         assert!(DEFAULT_LOCAL_FALLBACK_PHRASES.contains(&reply.content.as_str()));
+    }
+
+    #[tokio::test]
+    async fn fallback_handles_500_502_503_504_empty_and_invalid_json() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_ok = Arc::clone(&hits);
+
+        let app = Router::new()
+            .route(
+                "/e500",
+                post(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, "boom") }),
+            )
+            .route(
+                "/e502",
+                post(|| async { (AxumStatus::BAD_GATEWAY, "bad gateway") }),
+            )
+            .route(
+                "/e503",
+                post(|| async { (AxumStatus::SERVICE_UNAVAILABLE, "overloaded") }),
+            )
+            .route(
+                "/e504",
+                post(|| async { (AxumStatus::GATEWAY_TIMEOUT, "gateway timeout") }),
+            )
+            .route(
+                "/empty",
+                post(|| async { (AxumStatus::OK, Json(json!({ "choices": [] }))) }),
+            )
+            .route(
+                "/badjson",
+                post(|| async { (AxumStatus::OK, "{not-valid-json") }),
+            )
+            .route(
+                "/ok",
+                post(move || {
+                    let c = Arc::clone(&hits_ok);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            AxumStatus::OK,
+                            Json(json!({
+                                "choices": [{ "message": { "content": "WAVE|Recovered!" } }]
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = tcp.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(tcp, app).await;
+        });
+
+        let mk = |name: &str, path: &str| AiProviderConfig {
+            name: name.into(),
+            enabled: true,
+            base_url: format!("http://127.0.0.1:{port}{path}"),
+            model: format!("{name}-model"),
+            api_key: String::new(),
+            timeout_seconds: None,
+        };
+
+        let cfg = AiConfig {
+            enabled: true,
+            ai_timeout_seconds: 2,
+            ai_providers: vec![
+                mk("p500", "/e500"),
+                mk("p502", "/e502"),
+                mk("p503", "/e503"),
+                mk("p504", "/e504"),
+                mk("pempty", "/empty"),
+                mk("pbadjson", "/badjson"),
+                mk("pok", "/ok"),
+            ],
+            ..AiConfig::default()
+        };
+
+        let svc = LlmService::new(cfg);
+        let reply = svc.ask("SYS", "HI").await.expect("should recover on pok");
+        assert_eq!(reply.provider_name, "pok");
+        assert_eq!(reply.content, "WAVE|Recovered!");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Verify direct InvalidResponse classification on invalid JSON.
+        let bad_err = OpenAiCompatibleClient::new()
+            .chat_completion(
+                &mk("bad", "/badjson"),
+                "SYS",
+                "HI",
+                32,
+                0.7,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("invalid json should fail");
+        assert!(matches!(bad_err, ProviderError::InvalidResponse(_)));
+        assert_eq!(bad_err.short_reason(), "invalid JSON");
+        assert!(!bad_err.trips_circuit_breaker());
+        // Only 503 among the failed entries above should trip the circuit breaker.
+        assert!(svc
+            .paused_remaining(0, &svc.config().ai_providers[0])
+            .is_none());
+        assert!(svc
+            .paused_remaining(1, &svc.config().ai_providers[1])
+            .is_none());
+        assert!(svc
+            .paused_remaining(2, &svc.config().ai_providers[2])
+            .is_some());
+        assert!(svc
+            .paused_remaining(3, &svc.config().ai_providers[3])
+            .is_none());
+        assert!(svc
+            .paused_remaining(4, &svc.config().ai_providers[4])
+            .is_none());
+        assert!(svc
+            .paused_remaining(5, &svc.config().ai_providers[5])
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_pauses_429_and_503_and_recovers_after_expiry() {
+        let hits_429 = Arc::new(AtomicU64::new(0));
+        let hits_503 = Arc::new(AtomicU64::new(0));
+        let hits_ok = Arc::new(AtomicU64::new(0));
+
+        let c_429 = Arc::clone(&hits_429);
+        let c_503 = Arc::clone(&hits_503);
+        let c_ok = Arc::clone(&hits_ok);
+
+        let app = Router::new()
+            .route(
+                "/p429",
+                post(move || {
+                    let c = Arc::clone(&c_429);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (AxumStatus::TOO_MANY_REQUESTS, "limit reached")
+                    }
+                }),
+            )
+            .route(
+                "/p503",
+                post(move || {
+                    let c = Arc::clone(&c_503);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (AxumStatus::SERVICE_UNAVAILABLE, "busy")
+                    }
+                }),
+            )
+            .route(
+                "/ok",
+                post(move || {
+                    let c = Arc::clone(&c_ok);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            AxumStatus::OK,
+                            Json(json!({
+                                "choices": [{ "message": { "content": "SIT|Ready" } }]
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = tcp.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(tcp, app).await;
+        });
+
+        // Use duplicate provider names to confirm slot keys do not collide.
+        let cfg = AiConfig {
+            enabled: true,
+            ai_timeout_seconds: 2,
+            ai_providers: vec![
+                AiProviderConfig {
+                    name: "gemini".into(),
+                    enabled: true,
+                    base_url: format!("http://127.0.0.1:{port}/p429"),
+                    model: "gemini-3.5-flash-lite".into(),
+                    api_key: String::new(),
+                    timeout_seconds: None,
+                },
+                AiProviderConfig {
+                    name: "gemini".into(),
+                    enabled: true,
+                    base_url: format!("http://127.0.0.1:{port}/p503"),
+                    model: "gemma-4-26b-a4b-it".into(),
+                    api_key: String::new(),
+                    timeout_seconds: None,
+                },
+                AiProviderConfig {
+                    name: "ok".into(),
+                    enabled: true,
+                    base_url: format!("http://127.0.0.1:{port}/ok"),
+                    model: "backup".into(),
+                    api_key: String::new(),
+                    timeout_seconds: None,
+                },
+            ],
+            ..AiConfig::default()
+        };
+
+        let svc = LlmService::with_circuit_breaker(cfg, Duration::from_millis(250));
+
+        // 1st call hits both failing providers, pauses them, and succeeds on "ok".
+        let r1 = svc.ask("SYS", "1").await.expect("first ok");
+        assert_eq!(r1.provider_name, "ok");
+        assert_eq!(hits_429.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_503.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_ok.load(Ordering::SeqCst), 1);
+
+        // 2nd call skips both paused providers immediately.
+        let r2 = svc.ask("SYS", "2").await.expect("second ok");
+        assert_eq!(r2.provider_name, "ok");
+        assert_eq!(hits_429.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_503.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_ok.load(Ordering::SeqCst), 2);
+
+        // After expiry, both providers are retried normally.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(svc
+            .paused_remaining(0, &svc.config().ai_providers[0])
+            .is_none());
+        assert!(svc
+            .paused_remaining(1, &svc.config().ai_providers[1])
+            .is_none());
+
+        let r3 = svc.ask("SYS", "3").await.expect("third ok");
+        assert_eq!(r3.provider_name, "ok");
+        assert_eq!(hits_429.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_503.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_ok.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn all_providers_paused_returns_local_fallback_without_http_calls() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let app = Router::new().route(
+            "/p503",
+            post(move || {
+                let c = Arc::clone(&hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (AxumStatus::SERVICE_UNAVAILABLE, "down")
+                }
+            }),
+        );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = tcp.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(tcp, app).await;
+        });
+
+        let cfg = AiConfig {
+            enabled: true,
+            ai_timeout_seconds: 2,
+            ai_providers: vec![AiProviderConfig {
+                name: "gemini-flash-lite".into(),
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{port}/p503"),
+                model: "gemini-3.5-flash-lite".into(),
+                api_key: String::new(),
+                timeout_seconds: None,
+            }],
+            ..AiConfig::default()
+        };
+
+        let svc = LlmService::with_circuit_breaker(cfg, Duration::from_secs(60));
+        let r1 = svc
+            .ask_with_fallback("SYS", "1", true, None)
+            .await
+            .expect("first fallback");
+        assert!(r1.from_fallback);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let r2 = svc
+            .ask_with_fallback("SYS", "2", true, None)
+            .await
+            .expect("second fallback");
+        assert!(r2.from_fallback);
+        assert_eq!(r2.provider_name, "local-fallback");
+        assert!(DEFAULT_LOCAL_FALLBACK_PHRASES.contains(&r2.content.as_str()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn initialize_validates_providers_without_spawning_local_server() {
+        let local_cfg = AiConfig {
+            enabled: true,
+            ai_providers: vec![AiProviderConfig {
+                name: "local-endpoint".into(),
+                enabled: true,
+                base_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                model: "local-model".into(),
+                api_key: String::new(),
+                timeout_seconds: None,
+            }],
+            ..AiConfig::default()
+        };
+        let svc = LlmService::new(local_cfg);
+        let init = svc.initialize().await;
+        assert_eq!(init.status, LlmInitStatus::Ready);
+        assert_eq!(init.active_provider.as_deref(), Some("local-endpoint"));
+
+        let invalid_cfg = AiConfig {
+            enabled: true,
+            ai_providers: vec![
+                AiProviderConfig {
+                    name: "missing-fields".into(),
+                    enabled: true,
+                    base_url: String::new(),
+                    model: String::new(),
+                    api_key: String::new(),
+                    timeout_seconds: None,
+                },
+                AiProviderConfig {
+                    name: "missing-key".into(),
+                    enabled: true,
+                    base_url: "https://example.com/v1/chat/completions".into(),
+                    model: "m".into(),
+                    api_key: "env:ASUNA_DEFINITELY_UNSET_KEY_999999".into(),
+                    timeout_seconds: None,
+                },
+            ],
+            ..AiConfig::default()
+        };
+        let bad_svc = LlmService::new(invalid_cfg);
+        let bad_init = bad_svc.initialize().await;
+        assert_eq!(bad_init.status, LlmInitStatus::Unavailable);
+        assert!(bad_init.detail.contains("missing base_url or model"));
+        assert!(bad_init.detail.contains("missing API key"));
     }
 }

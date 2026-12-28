@@ -457,10 +457,7 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
 
         let service = LlmService::new(config);
         let init = service.initialize().await;
-        println!(
-            "LLM init      : {:?} (started_local={}) — {}",
-            init.status, init.started_local_server, init.detail
-        );
+        println!("LLM init      : {:?} — {}", init.status, init.detail);
 
         if init.is_ok() {
             match service.ask(DEFAULT_SYSTEM_PROMPT, &eval.prompt_line).await {
@@ -497,7 +494,6 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
             );
         }
 
-        service.shutdown();
         ExitCode::SUCCESS
     })
 }

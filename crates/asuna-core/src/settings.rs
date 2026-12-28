@@ -445,9 +445,7 @@ impl ShimejiSettings {
         }
         let providers_path = base_dir.join(crate::config::DEFAULT_PROVIDERS_PATH);
         if !providers_path.is_file() {
-            let mut def = crate::config::AiConfig::default();
-            def.ai_providers =
-                crate::config::AiConfig::default_providers(&def.ollama_url, &def.model);
+            let def = crate::config::AiConfig::default();
             let _ = def.save_providers_to_path(&providers_path);
         }
         let mood_path = base_dir.join("conf/mood_schedule.json");

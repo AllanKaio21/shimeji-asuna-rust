@@ -1,7 +1,7 @@
-//! Centralized configuration for local Ollama AI and desktop integrations.
+//! Centralized configuration for OpenAI-compatible AI providers and desktop integrations.
 //!
-//! Mirrors `AiConfig.java` exactly, loading `conf/ai_config.properties` in UTF-8
-//! with safe clamping and defaults.
+//! Loads `conf/ai_config.properties` in UTF-8 with safe clamping and defaults, plus the
+//! ordered OpenAI-compatible provider list from `conf/ai_providers.json`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -36,82 +36,22 @@ fn default_true() -> bool {
     true
 }
 
+impl Default for AiProviderConfig {
+    fn default() -> Self {
+        Self::new_empty()
+    }
+}
+
 impl AiProviderConfig {
-    /// Google AI Studio (Gemini / Gemma 3 OpenAI-compatible endpoint).
-    pub fn preset_gemini() -> Self {
+    /// Creates an empty OpenAI-compatible provider entry ready to be configured by the user.
+    pub fn new_empty() -> Self {
         Self {
-            name: "gemini".to_string(),
-            enabled: false,
-            base_url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-                .to_string(),
-            model: "gemma-3-12b-it".to_string(),
-            api_key: "env:GEMINI_API_KEY".to_string(),
-            timeout_seconds: None,
-        }
-    }
-
-    /// OpenRouter OpenAI-compatible endpoint.
-    pub fn preset_openrouter() -> Self {
-        Self {
-            name: "openrouter".to_string(),
-            enabled: false,
-            base_url: "https://openrouter.ai/api/v1/chat/completions".to_string(),
-            model: "qwen/qwen4-35b-a3b:floor".to_string(),
-            api_key: "env:OPENROUTER_API_KEY".to_string(),
-            timeout_seconds: None,
-        }
-    }
-
-    /// Groq OpenAI-compatible endpoint.
-    pub fn preset_groq() -> Self {
-        Self {
-            name: "groq".to_string(),
-            enabled: false,
-            base_url: "https://api.groq.com/openai/v1/chat/completions".to_string(),
-            model: "llama-3.1-8b-instant".to_string(),
-            api_key: "env:GROQ_API_KEY".to_string(),
-            timeout_seconds: None,
-        }
-    }
-
-    /// Cerebras OpenAI-compatible endpoint.
-    pub fn preset_cerebras() -> Self {
-        Self {
-            name: "cerebras".to_string(),
-            enabled: false,
-            base_url: "https://api.cerebras.ai/v1/chat/completions".to_string(),
-            model: "llama3.1-8b".to_string(),
-            api_key: "env:CEREBRAS_API_KEY".to_string(),
-            timeout_seconds: None,
-        }
-    }
-
-    /// Local Ollama OpenAI-compatible endpoint.
-    pub fn preset_ollama(model: &str) -> Self {
-        Self::preset_ollama_with_url("http://localhost:11434", model)
-    }
-
-    /// Local or custom Ollama endpoint normalized to `/v1/chat/completions`.
-    pub fn preset_ollama_with_url(ollama_url: &str, model: &str) -> Self {
-        let base = strip_trailing_slashes(ollama_url.trim().to_string());
-        let base_url = if base.ends_with("/chat/completions") {
-            base
-        } else if base.ends_with("/v1") {
-            format!("{base}/chat/completions")
-        } else {
-            format!("{base}/v1/chat/completions")
-        };
-        Self {
-            name: "ollama".to_string(),
+            name: String::new(),
             enabled: true,
-            base_url,
-            model: if model.trim().is_empty() {
-                "qwen2.5:0.5b".to_string()
-            } else {
-                model.trim().to_string()
-            },
+            base_url: String::new(),
+            model: String::new(),
             api_key: String::new(),
-            timeout_seconds: Some(25),
+            timeout_seconds: None,
         }
     }
 
@@ -194,17 +134,6 @@ impl AiProviderConfig {
     /// Returns a localized API key status label without exposing secret key values.
     pub fn localized_api_key_status(&self, messages: &crate::AiMessages) -> String {
         messages.get(self.api_key_status_key(), self.api_key_status_label())
-    }
-
-    /// Extracts the scheme+host(+port) origin from `base_url` (e.g. `http://localhost:11434`).
-    pub fn origin_url(&self) -> Option<String> {
-        let trimmed = self.base_url.trim();
-        let (scheme, rest) = trimmed.split_once("://")?;
-        let authority = rest.split('/').next()?;
-        if authority.is_empty() {
-            return None;
-        }
-        Some(format!("{scheme}://{authority}"))
     }
 }
 
@@ -296,13 +225,6 @@ pub struct AiConfig {
     pub ai_max_tokens: i32,
     pub ai_temperature: f32,
     pub ai_providers: Vec<AiProviderConfig>,
-    pub ollama_url: String,
-    pub model: String,
-    pub num_ctx: i32,
-    pub num_predict: i32,
-    pub num_thread: i32,
-    pub keep_alive: String,
-    pub startup_timeout_seconds: i32,
     pub monitor_interval_seconds: i32,
     pub milestone_minutes: i32,
     pub context_switch_min_seconds: i32,
@@ -397,8 +319,7 @@ impl AiConfig {
         Self::from_map(&map)
     }
 
-    /// Parses and applies a JSON/JSONC providers file onto `self`, keeping legacy Ollama
-    /// synthesis if the file is missing or contains no providers.
+    /// Parses and applies a JSON/JSONC providers file onto `self`.
     pub fn apply_providers_file_if_present(&mut self, path: &Path) {
         if !path.is_file() {
             return;
@@ -440,17 +361,6 @@ impl AiConfig {
         }
     }
 
-    /// Returns the default ordered provider list (cloud presets disabled + local Ollama enabled).
-    pub fn default_providers(ollama_url: &str, model: &str) -> Vec<AiProviderConfig> {
-        vec![
-            AiProviderConfig::preset_gemini(),
-            AiProviderConfig::preset_openrouter(),
-            AiProviderConfig::preset_groq(),
-            AiProviderConfig::preset_cerebras(),
-            AiProviderConfig::preset_ollama_with_url(ollama_url, model),
-        ]
-    }
-
     /// Saves the unified OpenAI-compatible provider config and global LLM parameters as JSON.
     pub fn save_providers_to_path(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -470,17 +380,8 @@ impl AiConfig {
         fs::write(path, format!("{json}\n"))
     }
 
-    /// Builds an [`AiConfig`] from a parsed key-value map with exact Java defaults and clamping.
+    /// Builds an [`AiConfig`] from a parsed key-value map with safe defaults and clamping.
     pub fn from_map(p: &HashMap<String, String>) -> Self {
-        let ollama_url =
-            strip_trailing_slashes(get_non_empty(p, "ollama.url", "http://127.0.0.1:11434"));
-        let ollama_url = if ollama_url.is_empty() {
-            "http://127.0.0.1:11434".to_string()
-        } else {
-            ollama_url
-        };
-        let model = get_non_empty(p, "ollama.model", "qwen2.5:0.5b");
-
         let lol_url = strip_trailing_slashes(get_non_empty(
             p,
             "lol.url",
@@ -512,18 +413,7 @@ impl AiConfig {
             ai_timeout_seconds,
             ai_max_tokens,
             ai_temperature,
-            ai_providers: vec![AiProviderConfig::preset_ollama_with_url(
-                &ollama_url,
-                &model,
-            )],
-            ollama_url,
-            model,
-            num_ctx: parse_i32(p, "ollama.num_ctx", 512).clamp(128, 4096),
-            num_predict: parse_i32(p, "ollama.num_predict", 60).clamp(16, 256),
-            num_thread: parse_i32(p, "ollama.num_thread", 2).clamp(1, 8),
-            keep_alive: get_non_empty(p, "ollama.keep_alive", "5m"),
-            startup_timeout_seconds: parse_i32(p, "ollama.startup_timeout_seconds", 10)
-                .clamp(2, 30),
+            ai_providers: Vec::new(),
             monitor_interval_seconds: parse_i32(p, "monitor.interval_seconds", 5).clamp(2, 60),
             milestone_minutes: parse_i32(p, "monitor.milestone_minutes", 30).clamp(1, 240),
             context_switch_min_seconds: parse_i32(p, "monitor.context_switch_min_seconds", 15)
@@ -617,7 +507,7 @@ impl AiConfig {
         }
     }
 
-    /// Saves all 41 configuration fields to `path` in UTF-8 `.properties` format.
+    /// Saves configuration fields to `path` in UTF-8 `.properties` format.
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -649,25 +539,7 @@ impl AiConfig {
             let escaped = self.system_prompt.replace('\r', "").replace('\n', "\\n");
             out.push_str(&format!("ai.system_prompt={escaped}\n"));
         }
-        out.push_str(&format!("ollama.url={}\n", self.ollama_url.trim()));
-        out.push_str(&format!("ollama.model={}\n", self.model.trim()));
-        out.push_str(&format!(
-            "ollama.num_ctx={}\n",
-            self.num_ctx.clamp(128, 4096)
-        ));
-        out.push_str(&format!(
-            "ollama.num_predict={}\n",
-            self.num_predict.clamp(16, 256)
-        ));
-        out.push_str(&format!(
-            "ollama.num_thread={}\n",
-            self.num_thread.clamp(1, 8)
-        ));
-        out.push_str(&format!("ollama.keep_alive={}\n", self.keep_alive.trim()));
-        out.push_str(&format!(
-            "ollama.startup_timeout_seconds={}\n\n",
-            self.startup_timeout_seconds.clamp(2, 30)
-        ));
+        out.push('\n');
 
         out.push_str(&format!(
             "monitor.interval_seconds={}\n",
@@ -887,12 +759,10 @@ mod tests {
     fn defaults_match_java_implementation() {
         let cfg = AiConfig::default();
         assert!(cfg.enabled);
-        assert_eq!(cfg.ollama_url, "http://127.0.0.1:11434");
-        assert_eq!(cfg.model, "qwen2.5:0.5b");
-        assert_eq!(cfg.num_ctx, 512);
-        assert_eq!(cfg.num_predict, 60);
-        assert_eq!(cfg.num_thread, 2);
-        assert_eq!(cfg.keep_alive, "5m");
+        assert!(cfg.ai_providers.is_empty());
+        assert_eq!(cfg.ai_timeout_seconds, 5);
+        assert_eq!(cfg.ai_max_tokens, 45);
+        assert_eq!(cfg.cooldown_seconds, 120);
         assert_eq!(cfg.bubble_duration_ms(), 7000);
         assert_eq!(cfg.webhook_port, 45678);
         assert_eq!(cfg.cage_sprites_sheet, "img/Asuna/cage_sheet.png");
@@ -903,22 +773,20 @@ mod tests {
     #[test]
     fn clamps_out_of_range_values_and_strips_slashes() {
         let mut map = HashMap::new();
-        map.insert("ollama.url".into(), "http://localhost:11434///".into());
         map.insert("lol.url".into(), "https://127.0.0.1:2999/".into());
-        map.insert("ollama.num_ctx".into(), "99999".into());
-        map.insert("ollama.num_predict".into(), "2".into());
-        map.insert("ollama.num_thread".into(), "64".into());
+        map.insert("ai.timeout_seconds".into(), "999".into());
+        map.insert("ai.max_tokens".into(), "2".into());
+        map.insert("ai.temperature".into(), "5.0".into());
         map.insert("webhook.port".into(), "80".into());
         map.insert("weather.latitude".into(), "-23,5505".into());
         map.insert("ai.enabled".into(), "no".into());
         map.insert("lol.enabled".into(), "1".into());
 
         let cfg = AiConfig::from_map(&map);
-        assert_eq!(cfg.ollama_url, "http://localhost:11434");
         assert_eq!(cfg.lol_url, "https://127.0.0.1:2999");
-        assert_eq!(cfg.num_ctx, 4096);
-        assert_eq!(cfg.num_predict, 16);
-        assert_eq!(cfg.num_thread, 8);
+        assert_eq!(cfg.ai_timeout_seconds, 60);
+        assert_eq!(cfg.ai_max_tokens, 16);
+        assert!((cfg.ai_temperature - 2.0).abs() < 1e-6);
         assert_eq!(cfg.webhook_port, 1024);
         assert!((cfg.weather_latitude - (-23.5505)).abs() < 1e-6);
         assert!(!cfg.enabled);
@@ -941,7 +809,7 @@ mod tests {
             .join(DEFAULT_CONFIG_PATH);
         assert!(path.is_file(), "expected real config at {:?}", path);
         let cfg = AiConfig::load_from_path(&path);
-        assert_eq!(cfg.ollama_url, "http://127.0.0.1:11434");
+        assert_eq!(cfg.ai_timeout_seconds, 5);
         assert_eq!(cfg.webhook_port, 45678);
         assert_eq!(cfg.mood_schedule_file, "conf/mood_schedule.json");
     }
@@ -952,8 +820,7 @@ mod tests {
         let path = dir.path().join("ai_config.properties");
         let cfg = AiConfig {
             system_prompt: "You are {name}, a friendly chibi.\nReply with ACTION|PHRASE.".into(),
-            model: "custom-model:1b".into(),
-            ai_providers: vec![AiProviderConfig::preset_ollama("custom-model:1b")],
+            ai_providers: Vec::new(),
             weather_city: "São Paulo".into(),
             weather_latitude: -23.5505,
             weather_longitude: -46.6333,
@@ -962,9 +829,7 @@ mod tests {
             ..AiConfig::default()
         };
         cfg.save_to_path(&path).expect("save");
-        let mut loaded = AiConfig::load_from_path(&path);
-        // Normalize localhost vs 127.0.0.1 for comparison of synthesized default Ollama entry
-        loaded.ai_providers = vec![AiProviderConfig::preset_ollama(&loaded.model)];
+        let loaded = AiConfig::load_from_path(&path);
         assert_eq!(loaded, cfg);
     }
 
@@ -986,10 +851,10 @@ mod tests {
                 },
                 /* block comment */
                 {
-                    "name": "ollama",
+                    "name": "custom-local",
                     "enabled": true,
-                    "base_url": "http://localhost:11434/v1/chat/completions",
-                    "model": "qwen2.5:0.5b",
+                    "base_url": "http://localhost:8080/v1/chat/completions",
+                    "model": "local-model",
                     "api_key": ""
                 }
             ]
@@ -1009,19 +874,35 @@ mod tests {
             cfg.ai_providers[0].base_url,
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         );
-        assert_eq!(cfg.ai_providers[1].name, "ollama");
+        assert_eq!(cfg.ai_providers[1].name, "custom-local");
         assert!(cfg.ai_providers[1].enabled);
     }
 
     #[test]
     fn resolves_api_keys_and_round_trips_providers_file() {
-        let local = AiProviderConfig::preset_ollama("qwen2.5:0.5b");
+        let local = AiProviderConfig {
+            name: "local-ai".into(),
+            enabled: true,
+            base_url: "http://localhost:8080/v1/chat/completions".into(),
+            model: "local-model".into(),
+            api_key: String::new(),
+            timeout_seconds: Some(25),
+        };
         assert_eq!(local.resolve_api_key(), None);
         assert!(local.is_local());
 
+        let base_remote = AiProviderConfig {
+            name: "remote-ai".into(),
+            enabled: true,
+            base_url: "https://example.com/v1/chat/completions".into(),
+            model: "remote-model".into(),
+            api_key: String::new(),
+            timeout_seconds: None,
+        };
+
         let literal = AiProviderConfig {
             api_key: "sk-test-literal-123".into(),
-            ..AiProviderConfig::preset_groq()
+            ..base_remote.clone()
         };
         assert_eq!(
             literal.resolve_api_key().as_deref(),
@@ -1030,7 +911,7 @@ mod tests {
 
         let missing_env = AiProviderConfig {
             api_key: "env:ASUNA_DEFINITELY_UNSET_VAR_987654".into(),
-            ..AiProviderConfig::preset_gemini()
+            ..base_remote.clone()
         };
         assert_eq!(missing_env.resolve_api_key(), None);
 
@@ -1038,15 +919,15 @@ mod tests {
         std::env::set_var(var_key, "secret-from-env");
         let from_env_prefix = AiProviderConfig {
             api_key: format!("env:{var_key}"),
-            ..AiProviderConfig::preset_openrouter()
+            ..base_remote.clone()
         };
         let from_braces = AiProviderConfig {
             api_key: format!("${{{var_key}}}"),
-            ..AiProviderConfig::preset_openrouter()
+            ..base_remote.clone()
         };
         let from_bare = AiProviderConfig {
             api_key: var_key.to_string(),
-            ..AiProviderConfig::preset_openrouter()
+            ..base_remote
         };
         assert_eq!(
             from_env_prefix.resolve_api_key().as_deref(),
@@ -1069,7 +950,7 @@ mod tests {
             ai_timeout_seconds: 7,
             ai_max_tokens: 40,
             ai_temperature: 0.75,
-            ai_providers: AiConfig::default_providers("http://localhost:11434", "qwen2.5:0.5b"),
+            ai_providers: vec![local, literal],
             ..AiConfig::default()
         };
         cfg.save_providers_to_path(&p).expect("save");
@@ -1080,7 +961,7 @@ mod tests {
         assert_eq!(loaded.ai_timeout_seconds, 7);
         assert_eq!(loaded.ai_max_tokens, 40);
         assert!((loaded.ai_temperature - 0.75).abs() < 0.01);
-        assert_eq!(loaded.ai_providers.len(), 5);
+        assert_eq!(loaded.ai_providers.len(), 2);
     }
 
     #[test]
@@ -1102,5 +983,35 @@ mod tests {
             "cage_sheet.png",
         );
         assert_eq!(resolved, miku_cage);
+    }
+
+    #[test]
+    fn example_providers_json_matches_expected_fallback_order() {
+        let example_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conf/ai_providers.example.json");
+        assert!(example_path.exists(), "missing {}", example_path.display());
+
+        let mut cfg = AiConfig::default();
+        cfg.apply_providers_file_if_present(&example_path);
+        assert!(
+            cfg.ai_providers.len() >= 3,
+            "expected at least 3 providers in example config"
+        );
+
+        let p0 = &cfg.ai_providers[0];
+        assert_eq!(p0.name, "gemini-flash-lite");
+        assert!(p0.enabled);
+        assert_eq!(p0.model, "gemini-3.5-flash-lite");
+
+        let p1 = &cfg.ai_providers[1];
+        assert_eq!(p1.name, "gemma-4");
+        assert!(p1.enabled);
+        assert_eq!(p1.model, "gemma-4-26b-a4b-it");
+
+        let p2 = &cfg.ai_providers[2];
+        assert_eq!(p2.name, "custom-local");
+        assert!(!p2.enabled);
+        assert_eq!(p2.model, "local-model");
+        assert!(p2.api_key.is_empty());
     }
 }

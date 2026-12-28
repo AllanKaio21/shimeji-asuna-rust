@@ -27,7 +27,7 @@ pub enum UiCommand {
     PromptStickyNote,
     DismissStickyNote,
     ToggleCage,
-    ReconnectOllama,
+    ReconnectAi,
     DismissMascot(MascotId),
     DismissOthers(MascotId),
     DismissAllOthers(MascotId),
@@ -318,9 +318,9 @@ pub fn build_context_menu(
     });
     entries.push(MenuEntry::Item {
         id: alloc(),
-        label: messages.get("AiMenuReconnectOllama", "AI: Reconnect Ollama"),
+        label: messages.get("AiMenuReconnect", "AI: Reconnect"),
         checked: None,
-        command: UiCommand::ReconnectOllama,
+        command: UiCommand::ReconnectAi,
     });
 
     entries.push(MenuEntry::Separator);

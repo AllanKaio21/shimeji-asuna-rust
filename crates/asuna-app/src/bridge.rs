@@ -278,8 +278,8 @@ pub fn build_weather_fallback_message(snapshot: &WeatherSnapshot, messages: &AiM
 /// Live telemetry summary shared with the `egui` Studio Stats tab.
 #[derive(Debug, Clone, Default)]
 pub struct BridgeStatusSnapshot {
-    pub ollama_status: String,
-    pub ollama_detail: String,
+    pub ai_status: String,
+    pub ai_detail: String,
     pub lol_in_game: bool,
     pub webhook_port: u16,
     pub last_weather: String,
@@ -351,13 +351,7 @@ impl BridgeHandle {
             || old_cfg.ai_providers != new_config.ai_providers
             || old_cfg.ai_timeout_seconds != new_config.ai_timeout_seconds
             || old_cfg.ai_max_tokens != new_config.ai_max_tokens
-            || (old_cfg.ai_temperature - new_config.ai_temperature).abs() > f32::EPSILON
-            || old_cfg.ollama_url != new_config.ollama_url
-            || old_cfg.model != new_config.model
-            || old_cfg.num_ctx != new_config.num_ctx
-            || old_cfg.num_predict != new_config.num_predict
-            || old_cfg.num_thread != new_config.num_thread
-            || old_cfg.keep_alive != new_config.keep_alive;
+            || (old_cfg.ai_temperature - new_config.ai_temperature).abs() > f32::EPSILON;
 
         if let Ok(mut g) = self.live_config.lock() {
             *g = Arc::clone(&new_config);
@@ -374,10 +368,9 @@ impl BridgeHandle {
         if llm_changed {
             let next_llm = Arc::new(LlmService::new((*new_config).clone()));
             if let Ok(mut g) = self.live_llm.lock() {
-                let prev = std::mem::replace(&mut *g, next_llm);
-                prev.shutdown();
+                *g = next_llm;
             }
-            self.reconnect_ollama();
+            self.reconnect_ai();
         }
     }
 
@@ -403,15 +396,15 @@ impl BridgeHandle {
         self.in_lol_game.load(Ordering::SeqCst)
     }
 
-    /// Re-checks Ollama connectivity and reloads the mood schedule from disk.
-    pub fn reconnect_ollama(&self) {
+    /// Re-validates configured AI providers and reloads the mood schedule from disk.
+    pub fn reconnect_ai(&self) {
         let msgs = self.cur_messages();
         if let Ok(mut mood) = self.mood.lock() {
             mood.reload_from_disk(&msgs);
         }
         let this = self.clone();
         self.rt.spawn(async move {
-            this.init_ollama_once().await;
+            this.init_ai_once().await;
         });
     }
 
@@ -581,22 +574,21 @@ impl BridgeHandle {
         });
     }
 
-    /// Signals background loops to stop and shuts down any Shimeji-owned local AI server.
+    /// Signals background loops to stop cleanly.
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.cur_llm().shutdown();
     }
 
-    async fn init_ollama_once(&self) {
+    async fn init_ai_once(&self) {
         let llm = self.cur_llm();
         let msgs = self.cur_messages();
         let init = llm.initialize().await;
         if let Ok(mut st) = self.status.lock() {
-            st.ollama_status = match (&init.active_provider, &init.active_model) {
+            st.ai_status = match (&init.active_provider, &init.active_model) {
                 (Some(p), Some(m)) => format!("{p} ({m})"),
                 _ => format!("{:?}", init.status),
             };
-            st.ollama_detail = init.detail.clone();
+            st.ai_detail = init.detail.clone();
         }
         if init.is_ok() {
             let label = match (&init.active_provider, &init.active_model) {
@@ -716,7 +708,7 @@ impl BridgeHandle {
                     Some(parsed.text)
                 };
                 if let Ok(mut st) = self.status.lock() {
-                    st.ollama_status = format!("{} ({})", reply.provider_name, reply.model);
+                    st.ai_status = format!("{} ({})", reply.provider_name, reply.model);
                 }
                 if let Some(ref t) = text {
                     self.record_log(format!("[{} / {}] {t}", reply.provider_name, reply.model));
@@ -766,8 +758,8 @@ pub fn start_background_services(
         last_ai_call_ms: Arc::new(AtomicU64::new(0)),
         last_webhook_ms: Arc::new(AtomicU64::new(0)),
         status: Arc::new(Mutex::new(BridgeStatusSnapshot {
-            ollama_status: messages.get("AiStatusInitializing", "Initializing..."),
-            ollama_detail: String::new(),
+            ai_status: messages.get("AiStatusInitializing", "Initializing..."),
+            ai_detail: String::new(),
             lol_in_game: false,
             webhook_port: if config.webhook_enabled {
                 config.webhook_port
@@ -780,10 +772,10 @@ pub fn start_background_services(
         })),
     };
 
-    // 1. Ollama startup
+    // 1. AI provider validation
     let h_init = handle.clone();
     rt.spawn(async move {
-        h_init.init_ollama_once().await;
+        h_init.init_ai_once().await;
     });
 
     // 2. Active window tracker & window nudge milestones
@@ -1098,7 +1090,7 @@ pub fn start_background_services(
                         if h_mood.ai_ready.load(Ordering::SeqCst) {
                             let prompt = format!(
                                 "Event: Time mood transition | Mood: {} | Tone: {} | Format: ACTION|PHRASE",
-                                tr.current.name, tr.current.ollama_tone_hint
+                                tr.current.name, tr.current.ai_tone_hint
                             );
                             h_mood
                                 .query_ai_and_emit(
@@ -1204,7 +1196,6 @@ mod tests {
             active_provider: None,
             active_model: None,
             detail: "none".into(),
-            started_local_server: false,
         };
         assert!(!build_llm_fallback_message(&init, &msgs).is_empty());
 
@@ -1213,7 +1204,6 @@ mod tests {
             active_provider: None,
             active_model: None,
             detail: "disabled".into(),
-            started_local_server: false,
         };
         assert!(!build_llm_fallback_message(&disabled, &msgs).is_empty());
 

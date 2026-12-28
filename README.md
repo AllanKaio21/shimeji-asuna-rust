@@ -16,7 +16,7 @@ Reescrita completa, idiomática e nativa para Windows do projeto **Shimeji-Asuna
 | Crate | Responsabilidade |
 |---|---|
 | `crates/asuna-core` | `AiConfig`, parser `.properties`, `AiMessages` (+ overlay TOML), `Point`/`Rect`, parser `ACTION\|PHRASE`, `MoodSchedule`, `StickyNoteStore`, `TrashSafetyGuard`, `WeatherCondition`. |
-| `crates/asuna-integrations` | `OllamaManager` (async), `WeatherService` (Open-Meteo), `LolLiveClient` + `LolGameStateTracker` (`127.0.0.1:2999`), `LocalWebhookServer` (`127.0.0.1:45678`). |
+| `crates/asuna-integrations` | `LlmService` / `OpenAiCompatibleClient` (async `/chat/completions` multi-provedor com fallback e circuit breaker), `WeatherService` (Open-Meteo), `LolLiveClient` + `LolGameStateTracker` (`127.0.0.1:2999`), `LocalWebhookServer` (`127.0.0.1:45678`). |
 | `crates/asuna-win32` | `WindowActivityTracker`, `WindowNudgeService`, `WindowsSmtcMediaProvider` (WinRT nativo), `WindowsFileTrashService` (`SHFileOperationW`), `CursorInteractionController`, `FileDragProximityWatcher`. |
 | `crates/asuna-engine` | Parser XML (`actions.xml`/`behaviors.xml`), avaliador `${...}`/`#{...}`, loader/slicer de sprite-sheets BGRA premultiplicado, física 2D, `Affordance` (`PlayGame` + TV CRT) e os 8 behaviors customizados (incl. `CagedState`). |
 | `crates/asuna-ui` | Janelas transparentes `UpdateLayeredWindow`, `SpeechBubble`, `StickyNoteOverlay`, tray icon (`Shell_NotifyIconW`), menu de contexto PT-BR, diálogo modal de post-it e OLE `IDropTarget`. |
@@ -37,14 +37,14 @@ cargo build --release
 ```powershell
 asuna-app.exe --check-config    # Valida config, i18n, XML, sprites e APIs Win32
 asuna-app.exe --test-media      # Consulta mídia atual via WinRT SMTC nativo
-asuna-app.exe --test-ai         # Testa avaliação LoL simulada + Ollama local
+asuna-app.exe --test-ai         # Testa avaliação LoL simulada + provedor de IA configurado
 asuna-app.exe --headless-smoke  # Executa smoke E2E headless do motor
 asuna-app.exe --version         # Exibe a versão
 ```
 
 ## Funcionalidades suportadas
 
-- **IA local (Ollama)**: respostas no formato `ACTION|PHRASE`, warm-up, auto-start oculto em loopback e fallback amigável.
+- **IA multi-provedor (OpenAI `/chat/completions`)**: lista ordenada configurável em `conf/ai_providers.json` (sem provedor fixo ou inicialização automática de servidor), fallback automático com circuit breaker (`429`/`503`), respostas no formato `ACTION|PHRASE` e fallback local amigável.
 - **League of Legends Live Client Data**: detecta início de partida, abates, multikills, mortes, objetivos, revisão de build e pausa monitores paralelos durante o jogo.
 - **Música (SMTC WinRT nativo)**: detecta troca de faixa sem PowerShell.
 - **Lixeira segura (Drag & Drop)**: validação `TrashSafetyGuard` (bloqueia pastas de sistema, raízes e o próprio Shimeji) + `SHFileOperationW` com `FOF_ALLOWUNDO`.

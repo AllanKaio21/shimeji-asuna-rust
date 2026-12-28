@@ -20,7 +20,7 @@ pub struct MoodBlock {
     pub end_hour: u8,
     pub default_animation: String,
     pub idle_frequency_multiplier: f64,
-    pub ollama_tone_hint: String,
+    pub ai_tone_hint: String,
     pub fallback_messages: Vec<String>,
 }
 
@@ -32,7 +32,7 @@ impl MoodBlock {
         end_hour: i32,
         default_animation: impl Into<String>,
         idle_frequency_multiplier: f64,
-        ollama_tone_hint: impl Into<String>,
+        ai_tone_hint: impl Into<String>,
         fallback_messages: Vec<String>,
     ) -> Self {
         let raw_name = name.into();
@@ -61,7 +61,7 @@ impl MoodBlock {
             end_hour: clamp_hour(end_hour),
             default_animation,
             idle_frequency_multiplier: mult,
-            ollama_tone_hint: ollama_tone_hint.into().trim().to_string(),
+            ai_tone_hint: ai_tone_hint.into().trim().to_string(),
             fallback_messages,
         }
     }
@@ -114,8 +114,8 @@ struct RawMoodBlock {
     default_animation: String,
     #[serde(rename = "idleFrequencyMultiplier", default = "default_multiplier")]
     idle_frequency_multiplier: f64,
-    #[serde(rename = "ollamaToneHint", default)]
-    ollama_tone_hint: String,
+    #[serde(rename = "aiToneHint", alias = "ollamaToneHint", default)]
+    ai_tone_hint: String,
     #[serde(rename = "fallbackMessages", default)]
     fallback_messages: Vec<String>,
 }
@@ -168,7 +168,7 @@ impl MoodSchedule {
                     end_hour: b.end_hour as i32,
                     default_animation: b.default_animation.clone(),
                     idle_frequency_multiplier: b.idle_frequency_multiplier,
-                    ollama_tone_hint: b.ollama_tone_hint.clone(),
+                    ai_tone_hint: b.ai_tone_hint.clone(),
                     fallback_messages: b.fallback_messages.clone(),
                 })
                 .collect(),
@@ -197,7 +197,7 @@ impl MoodSchedule {
                     b.end_hour,
                     b.default_animation,
                     b.idle_frequency_multiplier,
-                    b.ollama_tone_hint,
+                    b.ai_tone_hint,
                     msgs,
                 )
             })
@@ -334,7 +334,7 @@ impl MoodSchedule {
     pub fn current_tone_hint(&self) -> &str {
         self.current_mood
             .as_ref()
-            .map(|m| m.ollama_tone_hint.as_str())
+            .map(|m| m.ai_tone_hint.as_str())
             .unwrap_or("")
     }
 

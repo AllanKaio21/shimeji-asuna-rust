@@ -13,8 +13,7 @@ use asuna_core::{
     DEFAULT_SETTINGS_PATH, DEFAULT_THEME_PATH,
 };
 use asuna_integrations::{
-    build_geocoding_url, parse_geocoding_json, parse_installed_models, GeoLocation,
-    OpenAiCompatibleClient,
+    build_geocoding_url, parse_geocoding_json, GeoLocation, OpenAiCompatibleClient,
 };
 use asuna_win32::{is_shimeji_startup_enabled, set_shimeji_run_on_startup};
 use eframe::egui::{
@@ -70,8 +69,8 @@ pub struct StudioSnapshot {
     #[serde(default)]
     pub following_cursor: bool,
     pub fps: f32,
-    pub ollama_status: String,
-    pub ollama_detail: String,
+    pub ai_status: String,
+    pub ai_detail: String,
     pub lol_in_game: bool,
     pub webhook_port: u16,
     pub last_weather: String,
@@ -92,7 +91,7 @@ pub enum StudioCommand {
     TogglePause,
     DismissAll,
     EvaluateLol,
-    ReconnectOllama,
+    ReconnectAi,
     ToggleCage,
     SetBehavior { name: String },
     ToggleAllowed { flag: AllowedFlag },
@@ -196,14 +195,11 @@ pub fn run_studio(
         panel_show_allowed: false,
         panel_show_lang: false,
         run_on_startup,
-        installed_models: Vec::new(),
         weather_city_query,
         city_results: Vec::new(),
         city_search_rx: None,
         city_search_status: None,
         status_toast: None,
-        ollama_test_rx: None,
-        ollama_test_status: None,
         provider_test_rx: None,
         provider_test_status: None,
         snapshot: StudioSnapshot::default(),
@@ -243,14 +239,11 @@ struct StudioApp {
     panel_show_allowed: bool,
     panel_show_lang: bool,
     run_on_startup: bool,
-    installed_models: Vec<String>,
     weather_city_query: String,
     city_results: Vec<GeoLocation>,
     city_search_rx: Option<Receiver<Result<Vec<GeoLocation>, String>>>,
     city_search_status: Option<String>,
     status_toast: Option<(String, Instant)>,
-    ollama_test_rx: Option<Receiver<(String, Vec<String>)>>,
-    ollama_test_status: Option<String>,
     provider_test_rx: Option<Receiver<(usize, String)>>,
     provider_test_status: Option<(usize, String)>,
     snapshot: StudioSnapshot,
@@ -491,16 +484,7 @@ impl StudioApp {
         }
     }
 
-    fn poll_ollama_test(&mut self) {
-        if let Some(ref rx) = self.ollama_test_rx {
-            if let Ok((result, models)) = rx.try_recv() {
-                self.ollama_test_status = Some(result);
-                if !models.is_empty() {
-                    self.installed_models = models;
-                }
-                self.ollama_test_rx = None;
-            }
-        }
+    fn poll_async_tasks(&mut self) {
         if let Some(ref rx) = self.provider_test_rx {
             if let Ok((idx, msg)) = rx.try_recv() {
                 self.provider_test_status = Some((idx, msg));
@@ -531,21 +515,6 @@ impl StudioApp {
                 self.city_search_rx = None;
             }
         }
-    }
-
-    fn trigger_ollama_test(&mut self) {
-        let url = self.ai_config.ollama_url.clone();
-        let msgs = self.messages.clone();
-        let (tx, rx) = mpsc::channel();
-        self.ollama_test_rx = Some(rx);
-        self.ollama_test_status = Some(
-            self.messages
-                .get("StudioOllamaConnecting", "Connecting and listing models..."),
-        );
-        std::thread::spawn(move || {
-            let res = test_and_list_ollama_models(&url, &msgs);
-            let _ = tx.send(res);
-        });
     }
 
     fn trigger_provider_test(&mut self, idx: usize) {
@@ -626,10 +595,10 @@ impl StudioApp {
                                         .color(p1),
                                 );
                                 let status = if self.control_port.is_some() {
-                                    let ai_label = if self.snapshot.ollama_status.is_empty() {
+                                    let ai_label = if self.snapshot.ai_status.is_empty() {
                                         "..."
                                     } else {
-                                        &self.snapshot.ollama_status
+                                        &self.snapshot.ai_status
                                     };
                                     msgs.format(
                                         "StudioPanelStatusActive",
@@ -1460,13 +1429,11 @@ impl StudioApp {
             &self.theme,
         );
         let theme_copy = self.theme.clone();
-        let mut do_test_ollama = false;
-        let mut do_reconnect_ollama = false;
+        let mut do_reconnect_ai = false;
         let mut test_provider_idx: Option<usize> = None;
         let mut move_up_idx: Option<usize> = None;
         let mut move_down_idx: Option<usize> = None;
         let mut remove_idx: Option<usize> = None;
-        let installed_snapshot = self.installed_models.clone();
         let p_status = self.provider_test_status.clone();
         let remove_label = msgs.get("StudioCommonRemove", "Remove");
         let test_label = msgs.get("StudioCommonTest", "Test");
@@ -1479,19 +1446,10 @@ impl StudioApp {
                     msgs.get("StudioAiEnable", "Enable AI brain"),
                 );
                 if ui
-                    .button(msgs.get("StudioAiDetectOllama", "Detect Ollama models"))
+                    .button(msgs.get("StudioAiReconnect", "Reconnect AI"))
                     .clicked()
                 {
-                    do_test_ollama = true;
-                }
-                if ui
-                    .button(msgs.get("StudioAiReconnect", "Reconnect mascot"))
-                    .clicked()
-                {
-                    do_reconnect_ollama = true;
-                }
-                if let Some(ref status) = self.ollama_test_status {
-                    ui.label(RichText::new(status).strong());
+                    do_reconnect_ai = true;
                 }
             });
             ui.add_space(6.0);
@@ -1562,33 +1520,25 @@ impl StudioApp {
         );
         card(ui, &theme_copy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(msgs.get("StudioAiAddPreset", "Add preset:")).strong());
-                if ui.button("+ Gemini (AI Studio)").clicked() {
+                if ui
+                    .button(msgs.get("StudioAiAddProvider", "+ Add provider"))
+                    .clicked()
+                {
                     self.ai_config
                         .ai_providers
-                        .push(AiProviderConfig::preset_gemini());
-                }
-                if ui.button("+ OpenRouter").clicked() {
-                    self.ai_config
-                        .ai_providers
-                        .push(AiProviderConfig::preset_openrouter());
-                }
-                if ui.button("+ Groq").clicked() {
-                    self.ai_config
-                        .ai_providers
-                        .push(AiProviderConfig::preset_groq());
-                }
-                if ui.button("+ Cerebras").clicked() {
-                    self.ai_config
-                        .ai_providers
-                        .push(AiProviderConfig::preset_cerebras());
-                }
-                if ui.button("+ Ollama Local").clicked() {
-                    self.ai_config
-                        .ai_providers
-                        .push(AiProviderConfig::preset_ollama(&self.ai_config.model));
+                        .push(AiProviderConfig::new_empty());
                 }
             });
+            if self.ai_config.ai_providers.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(msgs.get(
+                        "StudioAiProvidersEmptyHint",
+                        "No providers configured yet. Click '+ Add provider' to add an OpenAI-compatible endpoint.",
+                    ))
+                    .size(12.0),
+                );
+            }
             ui.add_space(8.0);
 
             let total = self.ai_config.ai_providers.len();
@@ -1634,7 +1584,8 @@ impl StudioApp {
                             styled_text_edit(
                                 ui,
                                 &mut provider.name,
-                                &msgs.get("StudioAiProviderNameHint", "e.g.: gemini, groq, ollama"),
+                                &msgs
+                                    .get("StudioAiProviderNameHint", "e.g.: primary-ai, backup-ai"),
                                 240.0,
                             );
                             ui.end_row();
@@ -1650,30 +1601,12 @@ impl StudioApp {
                             ui.end_row();
 
                             ui.label(msgs.get("StudioAiProviderModel", "Model:"));
-                            ui.horizontal(|ui| {
-                                if provider.is_local() && !installed_snapshot.is_empty() {
-                                    egui::ComboBox::from_id_salt(format!("prov_model_{idx}"))
-                                        .selected_text(
-                                            msgs.get("StudioAiProviderModelsDropdown", "Models..."),
-                                        )
-                                        .width(120.0)
-                                        .show_ui(ui, |ui| {
-                                            for m in &installed_snapshot {
-                                                ui.selectable_value(
-                                                    &mut provider.model,
-                                                    m.clone(),
-                                                    m,
-                                                );
-                                            }
-                                        });
-                                }
-                                let mw = if provider.is_local() && !installed_snapshot.is_empty() {
-                                    220.0
-                                } else {
-                                    320.0
-                                };
-                                styled_text_edit(ui, &mut provider.model, "qwen2.5:0.5b", mw);
-                            });
+                            styled_text_edit(
+                                ui,
+                                &mut provider.model,
+                                &msgs.get("StudioAiProviderModelHint", "e.g.: model-id"),
+                                320.0,
+                            );
                             ui.end_row();
 
                             ui.label(msgs.get("StudioAiProviderApiKey", "API Key (or env:VAR):"));
@@ -1682,7 +1615,7 @@ impl StudioApp {
                                 &mut provider.api_key,
                                 &msgs.get(
                                     "StudioAiProviderApiKeyHint",
-                                    "Empty for local, or env:GEMINI_API_KEY",
+                                    "Optional (empty for local), or env:API_KEY",
                                 ),
                                 320.0,
                             );
@@ -1711,11 +1644,8 @@ impl StudioApp {
         if let Some(i) = test_provider_idx {
             self.trigger_provider_test(i);
         }
-        if do_test_ollama {
-            self.trigger_ollama_test();
-        }
-        if do_reconnect_ollama {
-            self.send_command(StudioCommand::ReconnectOllama);
+        if do_reconnect_ai {
+            self.send_command(StudioCommand::ReconnectAi);
         }
 
         ui.add_space(14.0);
@@ -2012,7 +1942,7 @@ impl StudioApp {
                         labeled_edit(
                             ui,
                             &msgs.get("StudioMoodTone", "AI Tone:"),
-                            &mut block.ollama_tone_hint,
+                            &mut block.ai_tone_hint,
                         );
                         let mut joined = block.fallback_messages.join("\n");
                         ui.label(
@@ -2353,7 +2283,7 @@ impl StudioApp {
             ui.add_space(6.0);
             ui.label(format!(
                 "AI: {} {}",
-                self.snapshot.ollama_status, self.snapshot.ollama_detail
+                self.snapshot.ai_status, self.snapshot.ai_detail
             ));
             ui.label(msgs.format(
                 "StudioStatsLolInGame",
@@ -2460,7 +2390,7 @@ impl eframe::App for StudioApp {
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(wanted_title));
         self.poll_snapshot();
-        self.poll_ollama_test();
+        self.poll_async_tasks();
 
         match self.mode {
             StudioMode::TrayPanel => self.render_tray_panel(ctx),
@@ -2721,65 +2651,6 @@ fn http_post_loopback(port: u16, path: &str, body: &str) -> bool {
     raw.contains("200 OK")
 }
 
-fn test_and_list_ollama_models(base_url: &str, messages: &AiMessages) -> (String, Vec<String>) {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let host_port = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed)
-        .split('/')
-        .next()
-        .unwrap_or("127.0.0.1:11434");
-
-    let addr = if let Ok(a) = host_port.parse() {
-        a
-    } else {
-        return (
-            messages.format(
-                "StudioOllamaInvalidEndpoint",
-                "Invalid endpoint: {0}",
-                &[host_port],
-            ),
-            Vec::new(),
-        );
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return (
-            messages.format("StudioOllamaOffline", "Offline ({0})", &[host_port]),
-            Vec::new(),
-        );
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let req = format!("GET /api/tags HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return (
-            messages.get("StudioOllamaSendFailed", "Failed to send request"),
-            Vec::new(),
-        );
-    }
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
-    if !raw.contains("200 OK") {
-        return (
-            messages.get(
-                "StudioOllamaUnexpectedStatus",
-                "Responded with unexpected status",
-            ),
-            Vec::new(),
-        );
-    }
-    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    let models = parse_installed_models(body);
-    (
-        messages.format(
-            "StudioOllamaOnlineCount",
-            "Online! ({0} model(s) found)",
-            &[&models.len().to_string()],
-        ),
-        models,
-    )
-}
-
 fn test_openai_provider_blocking(
     provider: &AiProviderConfig,
     max_tokens: i32,
@@ -2817,7 +2688,6 @@ fn test_openai_provider_blocking(
         match client
             .chat_completion(
                 provider,
-                None,
                 &sys_prompt,
                 &user_prompt,
                 max_tokens,

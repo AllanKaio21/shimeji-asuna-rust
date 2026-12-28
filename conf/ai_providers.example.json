@@ -3,37 +3,46 @@
   // Copie este arquivo para conf/ai_providers.json e ative os provedores na ordem desejada.
   // Comentários // e /* */ são suportados automaticamente pelo Shimeji.
   //
-  // Em `api_key`, você pode deixar "" (para Ollama local), colocar o nome da variável de
-  // ambiente como "env:GEMINI_API_KEY" / "${GROQ_API_KEY}" / "GROQ_API_KEY", ou a chave direta.
+  // Em `api_key`, você pode deixar "" (para servidores locais sem autenticação), colocar o nome
+  // da variável de ambiente como "env:GEMINI_API_KEY" / "${GROQ_API_KEY}" / "GROQ_API_KEY", ou a chave direta.
 
   "ai_cooldown_seconds": 45,
-  // Para provedores em nuvem (Gemini/Groq/OpenRouter/Cerebras), 5s é ótimo.
-  // Dica: se usar apenas Ollama local em CPU, aumente para 10-15s.
+  // Para provedores em nuvem, 5s é ótimo.
+  // Dica: para servidores locais rodando em CPU, você pode definir `timeout_seconds` maior por provedor.
   "ai_timeout_seconds": 5,
   "ai_max_tokens": 45,
   "ai_temperature": 0.8,
 
   "ai_providers": [
-    // 1. Google AI Studio (Gemini / Gemma 3)
-    // Alternativa de modelo: "gemini-3.1-flash-lite"
+    // 1. Google AI Studio (principal)
     {
-      "name": "gemini",
-      "enabled": false,
+      "name": "gemini-flash-lite",
+      "enabled": true,
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-      "model": "gemma-3-12b-it",
+      "model": "gemini-3.5-flash-lite",
       "api_key": "env:GEMINI_API_KEY"
     },
 
-    // 2. OpenRouter
+    // 2. Google AI Studio (fallback automático se HTTP 429/5xx/timeout)
     {
-      "name": "openrouter",
-      "enabled": false,
-      "base_url": "https://openrouter.ai/api/v1/chat/completions",
-      "model": "qwen/qwen4-35b-a3b:floor",
-      "api_key": "env:OPENROUTER_API_KEY"
+      "name": "gemma-4",
+      "enabled": true,
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "model": "gemma-4-26b-a4b-it",
+      "api_key": "env:GEMINI_API_KEY"
     },
 
-    // 3. Groq
+    // 3. Endpoint local/customizado compatível com OpenAI (backup opcional, sem API key)
+    {
+      "name": "custom-local",
+      "enabled": false,
+      "base_url": "http://localhost:8080/v1/chat/completions",
+      "model": "local-model",
+      "api_key": "",
+      "timeout_seconds": 25
+    },
+
+    // 4. Groq (opcional)
     {
       "name": "groq",
       "enabled": false,
@@ -42,23 +51,22 @@
       "api_key": "env:GROQ_API_KEY"
     },
 
-    // 4. Cerebras
+    // 5. OpenRouter (opcional)
+    {
+      "name": "openrouter",
+      "enabled": false,
+      "base_url": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "qwen/qwen4-35b-a3b:floor",
+      "api_key": "env:OPENROUTER_API_KEY"
+    },
+
+    // 6. Cerebras (opcional)
     {
       "name": "cerebras",
       "enabled": false,
       "base_url": "https://api.cerebras.ai/v1/chat/completions",
       "model": "llama3.1-8b",
       "api_key": "env:CEREBRAS_API_KEY"
-    },
-
-    // 5. Ollama (local, sem API key; timeout maior opcional para CPU)
-    {
-      "name": "ollama",
-      "enabled": true,
-      "base_url": "http://localhost:11434/v1/chat/completions",
-      "model": "qwen2.5:0.5b",
-      "api_key": "",
-      "timeout_seconds": 25
     }
   ]
 }

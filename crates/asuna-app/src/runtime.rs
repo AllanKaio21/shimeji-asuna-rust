@@ -368,8 +368,8 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
                     StudioCommand::EvaluateLol => {
                         bridge.evaluate_lol_now();
                     }
-                    StudioCommand::ReconnectOllama => {
-                        bridge.reconnect_ollama();
+                    StudioCommand::ReconnectAi => {
+                        bridge.reconnect_ai();
                     }
                     StudioCommand::ToggleCage => {
                         handle_ui_command(
@@ -571,8 +571,8 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
                     paused: estats.paused,
                     following_cursor: estats.following_cursor,
                     fps: measured_fps,
-                    ollama_status: bstat.ollama_status,
-                    ollama_detail: bstat.ollama_detail,
+                    ai_status: bstat.ai_status,
+                    ai_detail: bstat.ai_detail,
                     lol_in_game: bstat.lol_in_game,
                     webhook_port: bstat.webhook_port,
                     last_weather: bstat.last_weather,
@@ -727,7 +727,7 @@ pub fn run_headless_smoke(base_dir: &Path) -> ExitCode {
 }
 
 /// Runs a comprehensive 9-part validation of assets, animations, behaviors, UI, Win32,
-/// loopback webhook, LoL/weather parsers, and live Ollama connectivity.
+/// loopback webhook, LoL/weather parsers, and live OpenAI-compatible LLM connectivity.
 pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     use std::collections::BTreeSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1343,7 +1343,6 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
                     &[&format!("{:?}", init.status), &init.detail],
                 );
                 report(9, &llm_label, false, &detail);
-                svc.shutdown();
                 return false;
             }
             match svc
@@ -1364,7 +1363,6 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
                         parsed.text
                     );
                     report(9, &llm_label, true, &detail);
-                    svc.shutdown();
                     true
                 }
                 Err(err) => {
@@ -1378,7 +1376,6 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
                             &[&err.to_string()],
                         ),
                     );
-                    svc.shutdown();
                     false
                 }
             }
@@ -1536,13 +1533,13 @@ fn handle_ui_command(
         UiCommand::EvaluateLol => {
             bridge.evaluate_lol_now();
         }
-        UiCommand::ReconnectOllama => {
+        UiCommand::ReconnectAi => {
             let bounds = mgr.primary_mascot().map(|m| m.bounds());
             let msg = host
                 .messages
-                .get("AiReconnecting", "Trying to reconnect my brain (Ollama)...");
+                .get("AiReconnecting", "Trying to reconnect my AI brain...");
             ui.show_bubble(&msg, Some(4000), bounds, work_area, now_ms);
-            bridge.reconnect_ollama();
+            bridge.reconnect_ai();
         }
         UiCommand::PromptStickyNote | UiCommand::MiddleClickMascot(_) => {
             let mascot_name = host.settings.active_mascot_name();

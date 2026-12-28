@@ -52,7 +52,7 @@ fn context_menu_pt_br_localization_and_all_commands() {
     let expected_trap = messages.get("AiMenuTrapInCage", "Trap in Cage");
     let expected_eval = messages.get("AiMenuEvaluateLol", "AI: Evaluate (LoL)");
     let expected_sticky = messages.get("AiMenuHoldStickyNote", "Hold Sticky Note");
-    let expected_reconnect = messages.get("AiMenuReconnectOllama", "AI: Reconnect Ollama");
+    let expected_reconnect = messages.get("AiMenuReconnect", "AI: Reconnect");
 
     assert!(find_label(&uncaged.entries, &expected_trap));
     assert!(find_label(&uncaged.entries, &expected_eval));

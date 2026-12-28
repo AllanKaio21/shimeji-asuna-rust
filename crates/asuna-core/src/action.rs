@@ -21,7 +21,7 @@ pub const UNINTERRUPTABLE_BEHAVIORS: &[&str] = &[
     "Divided",
 ];
 
-/// Default system prompt sent to Ollama.
+/// Default system prompt sent to AI providers.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Asuna, a cute and slightly sarcastic chibi. \
 Reply using the exact format ACTION|PHRASE (1 short sentence, max 20 words). \

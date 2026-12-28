@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Errors produced by Ollama, HTTP clients, or local server integrations.
+/// Errors produced by HTTP clients, AI providers, or local server integrations.
 #[derive(Debug, Error)]
 pub enum IntegrationError {
     /// Underlying HTTP client error.
@@ -17,15 +17,11 @@ pub enum IntegrationError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// Ollama was queried while not ready or unavailable.
-    #[error("Ollama unavailable: {0}")]
-    OllamaUnavailable(String),
+    /// AI service was queried while disabled or unavailable.
+    #[error("AI unavailable: {0}")]
+    AiUnavailable(String),
 
-    /// Ollama returned an explicit API error payload.
-    #[error("Ollama error: {0}")]
-    OllamaError(String),
-
-    /// Ollama returned an empty message content string.
+    /// Provider returned an empty message content string.
     #[error("Empty response from model")]
     EmptyModelResponse,
 
