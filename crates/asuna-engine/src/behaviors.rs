@@ -53,7 +53,7 @@ const CAGE_STRUGGLE_TIMELINE: &[(usize, u32, i32)] = &[
     (7, 4, 2),
     (8, 7, 0),
 ];
-const CAGE_EXHAUSTED_TIMELINE: &[(usize, u32)] = &[(9, 16), (4, 4)];
+const CAGE_EXHAUSTED_TIMELINE: &[(usize, u32)] = &[(4, 4), (9, 18)];
 const CAGE_RELEASE_TIMELINE: &[(usize, u32)] = &[(10, 6), (11, 14)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +136,7 @@ impl CagedState {
             step.finished = true;
             return step;
         }
+        step.new_look_right = Some(false);
 
         match self.phase {
             CagePhase::Sitting => {
@@ -1049,15 +1050,25 @@ mod tests {
         let mut struggle_events = 0;
         let mut release_events = 0;
 
+        let mut seen_exhausted_frames = Vec::new();
         for i in 0..500u64 {
-            phases.insert(caged.phase());
-            if caged.phase() == CagePhase::Exhausted {
+            let phase_before = caged.phase();
+            phases.insert(phase_before);
+            if phase_before == CagePhase::Exhausted {
                 saw_exhausted = true;
             }
-            if saw_exhausted && caged.phase() == CagePhase::Sitting {
+            if saw_exhausted && phase_before == CagePhase::Sitting {
                 returned_to_sit = true;
             }
             let step = caged.tick(i * 40);
+            assert_eq!(step.new_look_right, Some(false));
+            if phase_before == CagePhase::Exhausted {
+                if let Some(fidx) = step.frame_index {
+                    if seen_exhausted_frames.last().copied() != Some(fidx) {
+                        seen_exhausted_frames.push(fidx);
+                    }
+                }
+            }
             assert!(!step.finished, "cage must never finish on its own");
             for ev in step.events {
                 match ev {
@@ -1067,6 +1078,10 @@ mod tests {
                 }
             }
         }
+        assert!(
+            seen_exhausted_frames.starts_with(&[4, 9]),
+            "Exhausted phase must transition 4 -> 9, got {seen_exhausted_frames:?}"
+        );
 
         assert!(phases.contains(&CagePhase::Sitting));
         assert!(phases.contains(&CagePhase::StandingUp));
