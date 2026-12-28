@@ -15,11 +15,273 @@ use crate::properties;
 /// Default relative path to the configuration file.
 pub const DEFAULT_CONFIG_PATH: &str = "conf/ai_config.properties";
 
+/// Default relative path to the ordered OpenAI-compatible AI providers file (JSON/JSONC).
+pub const DEFAULT_PROVIDERS_PATH: &str = "conf/ai_providers.json";
+
+/// Single OpenAI-compatible `/chat/completions` provider entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiProviderConfig {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<i32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl AiProviderConfig {
+    /// Google AI Studio (Gemini / Gemma 3 OpenAI-compatible endpoint).
+    pub fn preset_gemini() -> Self {
+        Self {
+            name: "gemini".to_string(),
+            enabled: false,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+                .to_string(),
+            model: "gemma-3-12b-it".to_string(),
+            api_key: "env:GEMINI_API_KEY".to_string(),
+            timeout_seconds: None,
+        }
+    }
+
+    /// OpenRouter OpenAI-compatible endpoint.
+    pub fn preset_openrouter() -> Self {
+        Self {
+            name: "openrouter".to_string(),
+            enabled: false,
+            base_url: "https://openrouter.ai/api/v1/chat/completions".to_string(),
+            model: "qwen/qwen4-35b-a3b:floor".to_string(),
+            api_key: "env:OPENROUTER_API_KEY".to_string(),
+            timeout_seconds: None,
+        }
+    }
+
+    /// Groq OpenAI-compatible endpoint.
+    pub fn preset_groq() -> Self {
+        Self {
+            name: "groq".to_string(),
+            enabled: false,
+            base_url: "https://api.groq.com/openai/v1/chat/completions".to_string(),
+            model: "llama-3.1-8b-instant".to_string(),
+            api_key: "env:GROQ_API_KEY".to_string(),
+            timeout_seconds: None,
+        }
+    }
+
+    /// Cerebras OpenAI-compatible endpoint.
+    pub fn preset_cerebras() -> Self {
+        Self {
+            name: "cerebras".to_string(),
+            enabled: false,
+            base_url: "https://api.cerebras.ai/v1/chat/completions".to_string(),
+            model: "llama3.1-8b".to_string(),
+            api_key: "env:CEREBRAS_API_KEY".to_string(),
+            timeout_seconds: None,
+        }
+    }
+
+    /// Local Ollama OpenAI-compatible endpoint.
+    pub fn preset_ollama(model: &str) -> Self {
+        Self::preset_ollama_with_url("http://localhost:11434", model)
+    }
+
+    /// Local or custom Ollama endpoint normalized to `/v1/chat/completions`.
+    pub fn preset_ollama_with_url(ollama_url: &str, model: &str) -> Self {
+        let base = strip_trailing_slashes(ollama_url.trim().to_string());
+        let base_url = if base.ends_with("/chat/completions") {
+            base
+        } else if base.ends_with("/v1") {
+            format!("{base}/chat/completions")
+        } else {
+            format!("{base}/v1/chat/completions")
+        };
+        Self {
+            name: "ollama".to_string(),
+            enabled: true,
+            base_url,
+            model: if model.trim().is_empty() {
+                "qwen2.5:0.5b".to_string()
+            } else {
+                model.trim().to_string()
+            },
+            api_key: String::new(),
+            timeout_seconds: Some(25),
+        }
+    }
+
+    /// Returns `true` if `base_url` targets loopback (`localhost` or `127.0.0.1`).
+    pub fn is_local(&self) -> bool {
+        let lower = self.base_url.to_ascii_lowercase();
+        lower.contains("127.0.0.1") || lower.contains("localhost")
+    }
+
+    /// Resolves `api_key`, supporting empty (no auth header), `env:VAR`, `${VAR}`, `$VAR`,
+    /// bare uppercase environment variable names (when set in env), or literal key values.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let raw = self.api_key.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(var) = raw.strip_prefix("env:") {
+            let var_name = var.trim();
+            if var_name.is_empty() {
+                return None;
+            }
+            return std::env::var(var_name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
+        if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            let var_name = var.trim();
+            if var_name.is_empty() {
+                return None;
+            }
+            return std::env::var(var_name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
+        if let Some(var) = raw.strip_prefix('$') {
+            let var_name = var.trim();
+            if !var_name.is_empty() && is_env_var_name(var_name) {
+                return std::env::var(var_name)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+            }
+        }
+        if is_env_var_name(raw) {
+            if let Ok(val) = std::env::var(raw) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            return None;
+        }
+        Some(raw.to_string())
+    }
+
+    /// Returns a safe status label for UI/diagnostics without exposing secret key values.
+    pub fn api_key_status_label(&self) -> &'static str {
+        let raw = self.api_key.trim();
+        if raw.is_empty() {
+            return "sem chave (local)";
+        }
+        if self.resolve_api_key().is_some() {
+            "chave configurada"
+        } else {
+            "env var ausente"
+        }
+    }
+
+    /// Extracts the scheme+host(+port) origin from `base_url` (e.g. `http://localhost:11434`).
+    pub fn origin_url(&self) -> Option<String> {
+        let trimmed = self.base_url.trim();
+        let (scheme, rest) = trimmed.split_once("://")?;
+        let authority = rest.split('/').next()?;
+        if authority.is_empty() {
+            return None;
+        }
+        Some(format!("{scheme}://{authority}"))
+    }
+}
+
+fn is_env_var_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    s.len() >= 3
+        && first.is_ascii_uppercase()
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Optional JSON/JSONC wrapper structure for `conf/ai_providers.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ProvidersFile {
+    #[serde(default)]
+    ai_cooldown_seconds: Option<i32>,
+    #[serde(default)]
+    ai_timeout_seconds: Option<i32>,
+    #[serde(default)]
+    ai_max_tokens: Option<i32>,
+    #[serde(default)]
+    ai_temperature: Option<f32>,
+    #[serde(default)]
+    ai_providers: Vec<AiProviderConfig>,
+}
+
+/// Strips `//` line comments and `/* ... */` block comments outside JSON string literals.
+/// Preserves `http://` and `https://` inside quoted strings.
+pub fn strip_json_line_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Parsed, clamped application configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiConfig {
     pub enabled: bool,
     pub system_prompt: String,
+    pub ai_providers_file: String,
+    pub ai_timeout_seconds: i32,
+    pub ai_max_tokens: i32,
+    pub ai_temperature: f32,
+    pub ai_providers: Vec<AiProviderConfig>,
     pub ollama_url: String,
     pub model: String,
     pub num_ctx: i32,
@@ -70,19 +332,128 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
-    /// Loads configuration from [`DEFAULT_CONFIG_PATH`], falling back to defaults if unreadable.
+    /// Loads configuration from [`DEFAULT_CONFIG_PATH`] and its companion providers file.
     pub fn load_default() -> Self {
-        Self::load_from_path(Path::new(DEFAULT_CONFIG_PATH))
+        Self::load_from_base_dir(Path::new("."))
     }
 
-    /// Loads configuration from `path`, falling back to safe defaults if missing or unreadable.
+    /// Loads `conf/ai_config.properties` and `ai_providers_file` relative to `base_dir`.
+    pub fn load_from_base_dir(base_dir: &Path) -> Self {
+        let cfg_path = base_dir.join(DEFAULT_CONFIG_PATH);
+        let mut cfg = Self::load_from_path_only(&cfg_path);
+        let providers_path = base_dir.join(&cfg.ai_providers_file);
+        cfg.apply_providers_file_if_present(&providers_path);
+        cfg
+    }
+
+    /// Loads configuration from `path`, automatically checking a sibling providers file
+    /// when `ai_providers_file` exists relative to `path`'s workspace root or parent directory.
     pub fn load_from_path(path: &Path) -> Self {
+        let mut cfg = Self::load_from_path_only(path);
+        let base_guess = path
+            .parent()
+            .and_then(|p| {
+                if p.file_name().and_then(|n| n.to_str()) == Some("conf") {
+                    p.parent()
+                } else {
+                    Some(p)
+                }
+            })
+            .unwrap_or_else(|| Path::new("."));
+        let rel_path = base_guess.join(&cfg.ai_providers_file);
+        if rel_path.is_file() {
+            cfg.apply_providers_file_if_present(&rel_path);
+        } else if let Some(parent) = path.parent() {
+            if let Some(fname) = Path::new(&cfg.ai_providers_file).file_name() {
+                let sibling = parent.join(fname);
+                if sibling.is_file() {
+                    cfg.apply_providers_file_if_present(&sibling);
+                }
+            }
+        }
+        cfg
+    }
+
+    fn load_from_path_only(path: &Path) -> Self {
         let map = if path.is_file() {
             properties::load_file(path).unwrap_or_default()
         } else {
             HashMap::new()
         };
         Self::from_map(&map)
+    }
+
+    /// Parses and applies a JSON/JSONC providers file onto `self`, keeping legacy Ollama
+    /// synthesis if the file is missing or contains no providers.
+    pub fn apply_providers_file_if_present(&mut self, path: &Path) {
+        if !path.is_file() {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let stripped = strip_json_line_comments(&raw);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with('[') {
+            if let Ok(list) = serde_json::from_str::<Vec<AiProviderConfig>>(trimmed) {
+                if !list.is_empty() {
+                    self.ai_providers = list;
+                }
+            }
+            return;
+        }
+        if let Ok(file) = serde_json::from_str::<ProvidersFile>(trimmed) {
+            if let Some(cd) = file.ai_cooldown_seconds {
+                self.cooldown_seconds = cd.clamp(5, 3600);
+            }
+            if let Some(to) = file.ai_timeout_seconds {
+                self.ai_timeout_seconds = to.clamp(1, 60);
+            }
+            if let Some(mt) = file.ai_max_tokens {
+                self.ai_max_tokens = mt.clamp(16, 512);
+            }
+            if let Some(temp) = file.ai_temperature {
+                if temp.is_finite() {
+                    self.ai_temperature = temp.clamp(0.0, 2.0);
+                }
+            }
+            if !file.ai_providers.is_empty() {
+                self.ai_providers = file.ai_providers;
+            }
+        }
+    }
+
+    /// Returns the default ordered provider list (cloud presets disabled + local Ollama enabled).
+    pub fn default_providers(ollama_url: &str, model: &str) -> Vec<AiProviderConfig> {
+        vec![
+            AiProviderConfig::preset_gemini(),
+            AiProviderConfig::preset_openrouter(),
+            AiProviderConfig::preset_groq(),
+            AiProviderConfig::preset_cerebras(),
+            AiProviderConfig::preset_ollama_with_url(ollama_url, model),
+        ]
+    }
+
+    /// Saves the unified OpenAI-compatible provider config and global LLM parameters as JSON.
+    pub fn save_providers_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = ProvidersFile {
+            ai_cooldown_seconds: Some(self.cooldown_seconds.clamp(5, 3600)),
+            ai_timeout_seconds: Some(self.ai_timeout_seconds.clamp(1, 60)),
+            ai_max_tokens: Some(self.ai_max_tokens.clamp(16, 512)),
+            ai_temperature: Some((self.ai_temperature.clamp(0.0, 2.0) * 100.0).round() / 100.0),
+            ai_providers: self.ai_providers.clone(),
+        };
+        let json = serde_json::to_string_pretty(&file)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::write(path, format!("{json}\n"))
     }
 
     /// Builds an [`AiConfig`] from a parsed key-value map with exact Java defaults and clamping.
@@ -94,6 +465,7 @@ impl AiConfig {
         } else {
             ollama_url
         };
+        let model = get_non_empty(p, "ollama.model", "qwen2.5:0.5b");
 
         let lol_url = strip_trailing_slashes(get_non_empty(
             p,
@@ -107,14 +479,31 @@ impl AiConfig {
             raw_port.clamp(1024, 65535) as u16
         };
 
+        let cooldown_seconds =
+            parse_i32_any(p, &["ai.cooldown_seconds", "ai_cooldown_seconds"], 120).clamp(5, 3600);
+        let ai_timeout_seconds =
+            parse_i32_any(p, &["ai.timeout_seconds", "ai_timeout_seconds"], 5).clamp(1, 60);
+        let ai_max_tokens =
+            parse_i32_any(p, &["ai.max_tokens", "ai_max_tokens"], 45).clamp(16, 512);
+        let ai_temperature =
+            parse_f64_any(p, &["ai.temperature", "ai_temperature"], 0.8).clamp(0.0, 2.0) as f32;
+
         Self {
             enabled: parse_bool(p, "ai.enabled", true),
             system_prompt: p
                 .get("ai.system_prompt")
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default(),
+            ai_providers_file: get_non_empty(p, "ai.providers_file", DEFAULT_PROVIDERS_PATH),
+            ai_timeout_seconds,
+            ai_max_tokens,
+            ai_temperature,
+            ai_providers: vec![AiProviderConfig::preset_ollama_with_url(
+                &ollama_url,
+                &model,
+            )],
             ollama_url,
-            model: get_non_empty(p, "ollama.model", "qwen2.5:0.5b"),
+            model,
             num_ctx: parse_i32(p, "ollama.num_ctx", 512).clamp(128, 4096),
             num_predict: parse_i32(p, "ollama.num_predict", 60).clamp(16, 256),
             num_thread: parse_i32(p, "ollama.num_thread", 2).clamp(1, 8),
@@ -126,7 +515,7 @@ impl AiConfig {
             context_switch_min_seconds: parse_i32(p, "monitor.context_switch_min_seconds", 15)
                 .clamp(5, 300),
             app_renotify_minutes: parse_i32(p, "monitor.app_renotify_minutes", 30).clamp(1, 240),
-            cooldown_seconds: parse_i32(p, "ai.cooldown_seconds", 120).clamp(10, 3600),
+            cooldown_seconds,
             new_app_cooldown_seconds: parse_i32(p, "ai.new_app_cooldown_seconds", 25).clamp(5, 600),
             bubble_duration_seconds: parse_i32(p, "bubble.duration_seconds", 7).clamp(3, 20),
             lol_enabled: parse_bool(p, "lol.enabled", true),
@@ -222,8 +611,26 @@ impl AiConfig {
             }
         }
         let mut out = String::new();
-        out.push_str("# Centralized configuration for local AI (Ollama) and integrations.\n");
+        out.push_str(
+            "# Centralized configuration for AI providers (OpenAI-compatible) and integrations.\n",
+        );
         out.push_str(&format!("ai.enabled={}\n", self.enabled));
+        out.push_str(&format!(
+            "ai.providers_file={}\n",
+            self.ai_providers_file.trim()
+        ));
+        out.push_str(&format!(
+            "ai.timeout_seconds={}\n",
+            self.ai_timeout_seconds.clamp(1, 60)
+        ));
+        out.push_str(&format!(
+            "ai.max_tokens={}\n",
+            self.ai_max_tokens.clamp(16, 512)
+        ));
+        out.push_str(&format!(
+            "ai.temperature={:.2}\n",
+            self.ai_temperature.clamp(0.0, 2.0)
+        ));
         if !self.system_prompt.trim().is_empty() {
             let escaped = self.system_prompt.replace('\r', "").replace('\n', "\\n");
             out.push_str(&format!("ai.system_prompt={escaped}\n"));
@@ -419,11 +826,35 @@ fn parse_i32(p: &HashMap<String, String>, key: &str, fallback: i32) -> i32 {
         .unwrap_or(fallback)
 }
 
+fn parse_i32_any(p: &HashMap<String, String>, keys: &[&str], fallback: i32) -> i32 {
+    for key in keys {
+        if let Some(raw) = p.get(*key) {
+            if let Ok(v) = raw.trim().parse::<i32>() {
+                return v;
+            }
+        }
+    }
+    fallback
+}
+
 fn parse_f64(p: &HashMap<String, String>, key: &str, fallback: f64) -> f64 {
     p.get(key)
         .and_then(|raw| raw.trim().replace(',', ".").parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(fallback)
+}
+
+fn parse_f64_any(p: &HashMap<String, String>, keys: &[&str], fallback: f64) -> f64 {
+    for key in keys {
+        if let Some(raw) = p.get(*key) {
+            if let Ok(v) = raw.trim().replace(',', ".").parse::<f64>() {
+                if v.is_finite() {
+                    return v;
+                }
+            }
+        }
+    }
+    fallback
 }
 
 fn parse_bool(p: &HashMap<String, String>, key: &str, fallback: bool) -> bool {
@@ -508,6 +939,7 @@ mod tests {
         let cfg = AiConfig {
             system_prompt: "You are {name}, a friendly chibi.\nReply with ACTION|PHRASE.".into(),
             model: "custom-model:1b".into(),
+            ai_providers: vec![AiProviderConfig::preset_ollama("custom-model:1b")],
             weather_city: "São Paulo".into(),
             weather_latitude: -23.5505,
             weather_longitude: -46.6333,
@@ -516,8 +948,125 @@ mod tests {
             ..AiConfig::default()
         };
         cfg.save_to_path(&path).expect("save");
-        let loaded = AiConfig::load_from_path(&path);
+        let mut loaded = AiConfig::load_from_path(&path);
+        // Normalize localhost vs 127.0.0.1 for comparison of synthesized default Ollama entry
+        loaded.ai_providers = vec![AiProviderConfig::preset_ollama(&loaded.model)];
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn strip_json_line_comments_preserves_https_urls() {
+        let jsonc = r#"{
+            // Global settings
+            "ai_cooldown_seconds": 45,
+            "ai_timeout_seconds": 5,
+            "ai_max_tokens": 45,
+            "ai_temperature": 0.8,
+            "ai_providers": [
+                {
+                    "name": "gemini",
+                    "enabled": false,
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", // keep URL intact
+                    "model": "gemma-3-12b-it",
+                    "api_key": "env:GEMINI_API_KEY"
+                },
+                /* block comment */
+                {
+                    "name": "ollama",
+                    "enabled": true,
+                    "base_url": "http://localhost:11434/v1/chat/completions",
+                    "model": "qwen2.5:0.5b",
+                    "api_key": ""
+                }
+            ]
+        }"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("ai_providers.json");
+        fs::write(&p, jsonc).expect("write");
+
+        let mut cfg = AiConfig::default();
+        cfg.apply_providers_file_if_present(&p);
+        assert_eq!(cfg.cooldown_seconds, 45);
+        assert_eq!(cfg.ai_timeout_seconds, 5);
+        assert_eq!(cfg.ai_max_tokens, 45);
+        assert!((cfg.ai_temperature - 0.8).abs() < 0.01);
+        assert_eq!(cfg.ai_providers.len(), 2);
+        assert_eq!(
+            cfg.ai_providers[0].base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(cfg.ai_providers[1].name, "ollama");
+        assert!(cfg.ai_providers[1].enabled);
+    }
+
+    #[test]
+    fn resolves_api_keys_and_round_trips_providers_file() {
+        let local = AiProviderConfig::preset_ollama("qwen2.5:0.5b");
+        assert_eq!(local.resolve_api_key(), None);
+        assert!(local.is_local());
+
+        let literal = AiProviderConfig {
+            api_key: "sk-test-literal-123".into(),
+            ..AiProviderConfig::preset_groq()
+        };
+        assert_eq!(
+            literal.resolve_api_key().as_deref(),
+            Some("sk-test-literal-123")
+        );
+
+        let missing_env = AiProviderConfig {
+            api_key: "env:ASUNA_DEFINITELY_UNSET_VAR_987654".into(),
+            ..AiProviderConfig::preset_gemini()
+        };
+        assert_eq!(missing_env.resolve_api_key(), None);
+
+        let var_key = "ASUNA_UNIT_TEST_KEY_42";
+        std::env::set_var(var_key, "secret-from-env");
+        let from_env_prefix = AiProviderConfig {
+            api_key: format!("env:{var_key}"),
+            ..AiProviderConfig::preset_openrouter()
+        };
+        let from_braces = AiProviderConfig {
+            api_key: format!("${{{var_key}}}"),
+            ..AiProviderConfig::preset_openrouter()
+        };
+        let from_bare = AiProviderConfig {
+            api_key: var_key.to_string(),
+            ..AiProviderConfig::preset_openrouter()
+        };
+        assert_eq!(
+            from_env_prefix.resolve_api_key().as_deref(),
+            Some("secret-from-env")
+        );
+        assert_eq!(
+            from_braces.resolve_api_key().as_deref(),
+            Some("secret-from-env")
+        );
+        assert_eq!(
+            from_bare.resolve_api_key().as_deref(),
+            Some("secret-from-env")
+        );
+        std::env::remove_var(var_key);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("ai_providers.json");
+        let cfg = AiConfig {
+            cooldown_seconds: 60,
+            ai_timeout_seconds: 7,
+            ai_max_tokens: 40,
+            ai_temperature: 0.75,
+            ai_providers: AiConfig::default_providers("http://localhost:11434", "qwen2.5:0.5b"),
+            ..AiConfig::default()
+        };
+        cfg.save_providers_to_path(&p).expect("save");
+
+        let mut loaded = AiConfig::default();
+        loaded.apply_providers_file_if_present(&p);
+        assert_eq!(loaded.cooldown_seconds, 60);
+        assert_eq!(loaded.ai_timeout_seconds, 7);
+        assert_eq!(loaded.ai_max_tokens, 40);
+        assert!((loaded.ai_temperature - 0.75).abs() < 0.01);
+        assert_eq!(loaded.ai_providers.len(), 5);
     }
 
     #[test]

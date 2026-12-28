@@ -1,0 +1,64 @@
+{
+  // Configuração unificada de IA compatível com o padrão OpenAI (/chat/completions).
+  // Copie este arquivo para conf/ai_providers.json e ative os provedores na ordem desejada.
+  // Comentários // e /* */ são suportados automaticamente pelo Shimeji.
+  //
+  // Em `api_key`, você pode deixar "" (para Ollama local), colocar o nome da variável de
+  // ambiente como "env:GEMINI_API_KEY" / "${GROQ_API_KEY}" / "GROQ_API_KEY", ou a chave direta.
+
+  "ai_cooldown_seconds": 45,
+  // Para provedores em nuvem (Gemini/Groq/OpenRouter/Cerebras), 5s é ótimo.
+  // Dica: se usar apenas Ollama local em CPU, aumente para 10-15s.
+  "ai_timeout_seconds": 5,
+  "ai_max_tokens": 45,
+  "ai_temperature": 0.8,
+
+  "ai_providers": [
+    // 1. Google AI Studio (Gemini / Gemma 3)
+    // Alternativa de modelo: "gemini-3.1-flash-lite"
+    {
+      "name": "gemini",
+      "enabled": false,
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+      "model": "gemma-3-12b-it",
+      "api_key": "env:GEMINI_API_KEY"
+    },
+
+    // 2. OpenRouter
+    {
+      "name": "openrouter",
+      "enabled": false,
+      "base_url": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "qwen/qwen4-35b-a3b:floor",
+      "api_key": "env:OPENROUTER_API_KEY"
+    },
+
+    // 3. Groq
+    {
+      "name": "groq",
+      "enabled": false,
+      "base_url": "https://api.groq.com/openai/v1/chat/completions",
+      "model": "llama-3.1-8b-instant",
+      "api_key": "env:GROQ_API_KEY"
+    },
+
+    // 4. Cerebras
+    {
+      "name": "cerebras",
+      "enabled": false,
+      "base_url": "https://api.cerebras.ai/v1/chat/completions",
+      "model": "llama3.1-8b",
+      "api_key": "env:CEREBRAS_API_KEY"
+    },
+
+    // 5. Ollama (local, sem API key; timeout maior opcional para CPU)
+    {
+      "name": "ollama",
+      "enabled": true,
+      "base_url": "http://localhost:11434/v1/chat/completions",
+      "model": "qwen2.5:0.5b",
+      "api_key": "",
+      "timeout_seconds": 25
+    }
+  ]
+}

@@ -3,5 +3,6 @@
 *.pdb
 *.log
 conf/sticky_note.json
+conf/ai_providers.json
 .DS_Store
 Thumbs.db

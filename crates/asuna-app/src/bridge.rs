@@ -10,8 +10,8 @@ use asuna_core::{
     TrashSafetyGuard, WeatherCondition, DEFAULT_SYSTEM_PROMPT,
 };
 use asuna_integrations::{
-    InitResult, LocalWebhookServer, LolGameStateTracker, LolLiveClient, OllamaManager,
-    OllamaStatus, WeatherService, WeatherSnapshot, WebhookEvent,
+    LlmInitResult, LlmInitStatus, LlmService, LocalWebhookServer, LolGameStateTracker,
+    LolLiveClient, WeatherService, WeatherSnapshot, WebhookEvent,
 };
 use asuna_win32::{
     trash_files_safely, ActivityEvent, MediaSessionProvider, MediaSessionTracker, NudgePlan,
@@ -96,29 +96,20 @@ pub fn contains_build_keyword(text: &str, messages: &AiMessages) -> bool {
         .any(|kw| low.contains(&kw))
 }
 
-/// Builds a friendly localized fallback bubble when Ollama initialization fails.
-pub fn build_ollama_fallback_message(
-    init: &InitResult,
-    model: &str,
-    messages: &AiMessages,
-) -> String {
+/// Builds a friendly localized fallback bubble when AI initialization fails.
+pub fn build_llm_fallback_message(init: &LlmInitResult, messages: &AiMessages) -> String {
     match init.status {
-        OllamaStatus::ModelNotFound => messages.format(
-            "AiFallbackModelNotFound",
-            "Model not installed in Ollama! Run 'ollama pull {0}'. Staying in classic mode for now!",
-            &[model],
-        ),
-        OllamaStatus::OllamaNotInstalled => messages.get(
-            "AiFallbackNotInstalled",
-            "Could not find Ollama installed here. Staying in classic mode for now!",
-        ),
-        OllamaStatus::Disabled => messages.get(
+        LlmInitStatus::Disabled => messages.get(
             "AiFallbackDisabled",
             "AI mode is disabled in settings. Staying in classic mode!",
         ),
+        LlmInitStatus::NoEnabledProviders => messages.get(
+            "AiFallbackNoProviders",
+            "No AI provider is enabled in conf/ai_providers.json. Staying in classic mode!",
+        ),
         _ => messages.get(
             "AiFallbackGeneric",
-            "Oops, failed to load my AI brain (Ollama/model). Staying in classic mode for now!",
+            "Oops, failed to load my AI providers. Staying in classic mode for now!",
         ),
     }
 }
@@ -301,10 +292,10 @@ pub struct BridgeStatusSnapshot {
 pub struct BridgeHandle {
     config: Arc<AiConfig>,
     messages: Arc<AiMessages>,
-    ollama: Arc<OllamaManager>,
+    llm: Arc<LlmService>,
     live_config: Arc<Mutex<Arc<AiConfig>>>,
     live_messages: Arc<Mutex<Arc<AiMessages>>>,
-    live_ollama: Arc<Mutex<Arc<OllamaManager>>>,
+    live_llm: Arc<Mutex<Arc<LlmService>>>,
     live_mascot_name: Arc<Mutex<String>>,
     mood: Arc<Mutex<MoodSchedule>>,
     trash_guard: Arc<TrashSafetyGuard>,
@@ -334,11 +325,11 @@ impl BridgeHandle {
             .unwrap_or_else(|_| Arc::clone(&self.messages))
     }
 
-    fn cur_ollama(&self) -> Arc<OllamaManager> {
-        self.live_ollama
+    fn cur_llm(&self) -> Arc<LlmService> {
+        self.live_llm
             .lock()
             .map(|g| Arc::clone(&g))
-            .unwrap_or_else(|_| Arc::clone(&self.ollama))
+            .unwrap_or_else(|_| Arc::clone(&self.llm))
     }
 
     fn cur_mascot_name(&self) -> String {
@@ -348,7 +339,7 @@ impl BridgeHandle {
             .unwrap_or_else(|_| "Asuna".into())
     }
 
-    /// Hot-reloads AI config, localized messages, mascot persona name, and Ollama manager.
+    /// Hot-reloads AI config, localized messages, mascot persona name, and LLM provider pool.
     pub fn reload_config(
         &self,
         new_config: Arc<AiConfig>,
@@ -356,7 +347,11 @@ impl BridgeHandle {
         mascot_name: String,
     ) {
         let old_cfg = self.cur_config();
-        let ollama_changed = old_cfg.enabled != new_config.enabled
+        let llm_changed = old_cfg.enabled != new_config.enabled
+            || old_cfg.ai_providers != new_config.ai_providers
+            || old_cfg.ai_timeout_seconds != new_config.ai_timeout_seconds
+            || old_cfg.ai_max_tokens != new_config.ai_max_tokens
+            || (old_cfg.ai_temperature - new_config.ai_temperature).abs() > f32::EPSILON
             || old_cfg.ollama_url != new_config.ollama_url
             || old_cfg.model != new_config.model
             || old_cfg.num_ctx != new_config.num_ctx
@@ -376,10 +371,10 @@ impl BridgeHandle {
         if let Ok(mut mood) = self.mood.lock() {
             mood.reload_from_disk(&new_messages);
         }
-        if ollama_changed {
-            let next_ollama = Arc::new(OllamaManager::new((*new_config).clone()));
-            if let Ok(mut g) = self.live_ollama.lock() {
-                let prev = std::mem::replace(&mut *g, next_ollama);
+        if llm_changed {
+            let next_llm = Arc::new(LlmService::new((*new_config).clone()));
+            if let Ok(mut g) = self.live_llm.lock() {
+                let prev = std::mem::replace(&mut *g, next_llm);
                 prev.shutdown();
             }
             self.reconnect_ollama();
@@ -467,7 +462,7 @@ impl BridgeHandle {
                 });
                 return;
             }
-            let ollama = this.cur_ollama();
+            let llm = this.cur_llm();
             let tone = this
                 .mood
                 .lock()
@@ -479,9 +474,13 @@ impl BridgeHandle {
                 &cfg.system_prompt,
                 &this.cur_mascot_name(),
             );
-            match ollama.ask(&sys, &eval.prompt_line).await {
-                Ok(raw) => {
-                    let parsed = parse_action_and_text(Some(&raw), &msgs);
+            match llm.ask(&sys, &eval.prompt_line).await {
+                Ok(reply) => {
+                    let parsed = parse_action_and_text(Some(&reply.content), &msgs);
+                    this.record_log(format!(
+                        "[{} / {}] LoL: {}",
+                        reply.provider_name, reply.model, parsed.text
+                    ));
                     let final_text = if contains_build_keyword(&parsed.text, &msgs) {
                         parsed.text
                     } else {
@@ -582,37 +581,45 @@ impl BridgeHandle {
         });
     }
 
-    /// Signals background loops to stop and shuts down any Shimeji-owned Ollama server.
+    /// Signals background loops to stop and shuts down any Shimeji-owned local AI server.
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.cur_ollama().shutdown();
+        self.cur_llm().shutdown();
     }
 
     async fn init_ollama_once(&self) {
-        let ollama = self.cur_ollama();
-        let cfg = self.cur_config();
+        let llm = self.cur_llm();
         let msgs = self.cur_messages();
-        let init = ollama.initialize().await;
-        let active_model = ollama.active_model();
+        let init = llm.initialize().await;
         if let Ok(mut st) = self.status.lock() {
-            st.ollama_status = format!("{:?}", init.status);
+            st.ollama_status = match (&init.active_provider, &init.active_model) {
+                (Some(p), Some(m)) => format!("{p} ({m})"),
+                _ => format!("{:?}", init.status),
+            };
             st.ollama_detail = init.detail.clone();
         }
         if init.is_ok() {
+            let label = match (&init.active_provider, &init.active_model) {
+                (Some(p), Some(m)) => format!("{p}: {m}"),
+                _ => llm.active_model(),
+            };
             self.ai_ready.store(true, Ordering::SeqCst);
-            self.record_log(format!("Ollama conectado: {active_model}"));
+            self.record_log(format!("IA pronta: {label}"));
             let _ = self.tx.send(BridgeEffect::ShowBubble {
                 text: msgs.format(
                     "AiGreetingOnline",
                     "AI brain online ({0})! Keeping an eye on you~",
-                    &[&active_model],
+                    &[&label],
                 ),
                 duration_ms: Some(5000),
             });
         } else {
             self.ai_ready.store(false, Ordering::SeqCst);
-            self.record_log(format!("Ollama indisponível: {:?}", init.status));
-            let fallback = build_ollama_fallback_message(&init, &cfg.model, &msgs);
+            self.record_log(format!(
+                "IA indisponível: {:?} ({})",
+                init.status, init.detail
+            ));
+            let fallback = build_llm_fallback_message(&init, &msgs);
             let _ = self.tx.send(BridgeEffect::ShowBubble {
                 text: fallback,
                 duration_ms: Some(6500),
@@ -673,12 +680,26 @@ impl BridgeHandle {
             &cfg.system_prompt,
             &self.cur_mascot_name(),
         );
-        let result = self.cur_ollama().ask(&sys_prompt, &prompt).await;
+        let llm = self.cur_llm();
+        let reply_opt = llm
+            .ask_with_fallback(&sys_prompt, &prompt, true, None)
+            .await;
         self.request_in_flight.store(false, Ordering::SeqCst);
 
-        match result {
-            Ok(raw) => {
-                let parsed = parse_action_and_text(Some(&raw), &msgs);
+        if let Some(reply) = reply_opt {
+            if reply.from_fallback {
+                let text = fallback_text
+                    .unwrap_or_else(|| parse_action_and_text(Some(&reply.content), &msgs).text);
+                let parsed = parse_action_and_text(Some(&reply.content), &msgs);
+                let act = fallback_action.unwrap_or(parsed.action);
+                self.record_log(format!("[local-fallback] {text}"));
+                let _ = self.tx.send(BridgeEffect::ApplyAiReply {
+                    action: act,
+                    text: Some(text),
+                    duration_ms,
+                });
+            } else {
+                let parsed = parse_action_and_text(Some(&reply.content), &msgs);
                 let act = if parsed.valid_format {
                     parsed.action
                 } else {
@@ -689,25 +710,17 @@ impl BridgeHandle {
                 } else {
                     Some(parsed.text)
                 };
+                if let Ok(mut st) = self.status.lock() {
+                    st.ollama_status = format!("{} ({})", reply.provider_name, reply.model);
+                }
+                if let Some(ref t) = text {
+                    self.record_log(format!("[{} / {}] {t}", reply.provider_name, reply.model));
+                }
                 let _ = self.tx.send(BridgeEffect::ApplyAiReply {
                     action: act,
                     text,
                     duration_ms,
                 });
-            }
-            Err(err) => {
-                tracing::debug!(%err, "Ollama query failed; using fallback");
-                if let Some(text) = fallback_text {
-                    if let Some(action) = fallback_action {
-                        let _ = self.tx.send(BridgeEffect::ApplyAiReply {
-                            action,
-                            text: Some(text),
-                            duration_ms,
-                        });
-                    } else {
-                        let _ = self.tx.send(BridgeEffect::ShowBubble { text, duration_ms });
-                    }
-                }
             }
         }
         true
@@ -722,7 +735,7 @@ pub fn start_background_services(
     rt: tokio::runtime::Handle,
 ) -> (BridgeHandle, mpsc::UnboundedReceiver<BridgeEffect>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let ollama = Arc::new(OllamaManager::new((*config).clone()));
+    let llm = Arc::new(LlmService::new((*config).clone()));
     let mood = Arc::new(Mutex::new(MoodSchedule::load(
         PathBuf::from(&config.mood_schedule_file),
         config.mood_schedule_enabled,
@@ -732,10 +745,10 @@ pub fn start_background_services(
     let handle = BridgeHandle {
         config: Arc::clone(&config),
         messages: Arc::clone(&messages),
-        ollama: Arc::clone(&ollama),
+        llm: Arc::clone(&llm),
         live_config: Arc::new(Mutex::new(Arc::clone(&config))),
         live_messages: Arc::new(Mutex::new(Arc::clone(&messages))),
-        live_ollama: Arc::new(Mutex::new(ollama)),
+        live_llm: Arc::new(Mutex::new(llm)),
         live_mascot_name: Arc::new(Mutex::new("Asuna".into())),
         mood,
         trash_guard,
@@ -1181,20 +1194,23 @@ mod tests {
         assert!(build_weather_prompt(&snap).contains("Rain"));
         assert!(build_weather_fallback_message(&snap, &msgs).contains("20C"));
 
-        let init = InitResult {
-            status: OllamaStatus::ModelNotFound,
-            detail: "missing".into(),
-            started_server: false,
+        let init = LlmInitResult {
+            status: LlmInitStatus::NoEnabledProviders,
+            active_provider: None,
+            active_model: None,
+            detail: "none".into(),
+            started_local_server: false,
         };
-        assert!(build_ollama_fallback_message(&init, "qwen2.5:0.5b", &msgs)
-            .contains("ollama pull qwen2.5:0.5b"));
+        assert!(!build_llm_fallback_message(&init, &msgs).is_empty());
 
-        let missing = InitResult {
-            status: OllamaStatus::OllamaNotInstalled,
-            detail: "missing".into(),
-            started_server: false,
+        let disabled = LlmInitResult {
+            status: LlmInitStatus::Disabled,
+            active_provider: None,
+            active_model: None,
+            detail: "disabled".into(),
+            started_local_server: false,
         };
-        assert!(!build_ollama_fallback_message(&missing, "qwen2.5:0.5b", &msgs).is_empty());
+        assert!(!build_llm_fallback_message(&disabled, &msgs).is_empty());
 
         let renamed =
             effective_system_prompt_for(Some("cheerful"), &msgs, "You are {name}!", "Miku");

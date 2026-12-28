@@ -8,12 +8,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use asuna_core::{
-    AiConfig, AiMessages, AllowedFlag, MoodBlock, MoodSchedule, RgbaColor, ScalingFilter,
-    ShimejiSettings, ThemeConfig, ThemePreset, DEFAULT_CONFIG_PATH, DEFAULT_SETTINGS_PATH,
-    DEFAULT_THEME_PATH,
+    AiConfig, AiMessages, AiProviderConfig, AllowedFlag, MoodBlock, MoodSchedule, RgbaColor,
+    ScalingFilter, ShimejiSettings, ThemeConfig, ThemePreset, DEFAULT_CONFIG_PATH,
+    DEFAULT_SETTINGS_PATH, DEFAULT_THEME_PATH,
 };
 use asuna_integrations::{
     build_geocoding_url, parse_geocoding_json, parse_installed_models, GeoLocation,
+    OpenAiCompatibleClient,
 };
 use asuna_win32::{is_shimeji_startup_enabled, set_shimeji_run_on_startup};
 use eframe::egui::{
@@ -121,7 +122,7 @@ pub fn run_studio(
     let settings = ShimejiSettings::load_from_path(&base_dir.join(DEFAULT_SETTINGS_PATH));
     let theme =
         ThemeConfig::load_from_path(&base_dir.join(DEFAULT_THEME_PATH), &settings.theme_preset);
-    let ai_config = AiConfig::load_from_path(&base_dir.join(DEFAULT_CONFIG_PATH));
+    let ai_config = AiConfig::load_from_base_dir(&base_dir);
     let messages = AiMessages::load_for_language(&base_dir, &settings.language);
     let mood_blocks = MoodSchedule::load(
         base_dir.join(&ai_config.mood_schedule_file),
@@ -193,6 +194,8 @@ pub fn run_studio(
         status_toast: None,
         ollama_test_rx: None,
         ollama_test_status: None,
+        provider_test_rx: None,
+        provider_test_status: None,
         snapshot: StudioSnapshot::default(),
         last_poll: Instant::now() - Duration::from_secs(5),
         avatar_tex: None,
@@ -238,6 +241,8 @@ struct StudioApp {
     status_toast: Option<(String, Instant)>,
     ollama_test_rx: Option<Receiver<(String, Vec<String>)>>,
     ollama_test_status: Option<String>,
+    provider_test_rx: Option<Receiver<(usize, String)>>,
+    provider_test_status: Option<(usize, String)>,
     snapshot: StudioSnapshot,
     last_poll: Instant,
     avatar_tex: Option<TextureHandle>,
@@ -415,12 +420,15 @@ impl StudioApp {
         let r3 = self
             .ai_config
             .save_to_path(&self.base_dir.join(DEFAULT_CONFIG_PATH));
+        let r3b = self
+            .ai_config
+            .save_providers_to_path(&self.base_dir.join(&self.ai_config.ai_providers_file));
         let r4 = MoodSchedule::save_blocks_to_path(
             &self.mood_blocks,
             &self.base_dir.join(&self.ai_config.mood_schedule_file),
         );
-        match (r1, r2, r3, r4) {
-            (Ok(()), Ok(()), Ok(()), Ok(())) => {
+        match (r1, r2, r3, r3b, r4) {
+            (Ok(()), Ok(()), Ok(()), Ok(()), Ok(())) => {
                 if self.run_on_startup {
                     if let Ok(exe) = std::env::current_exe() {
                         let app_title = self.settings.display_app_title();
@@ -433,12 +441,13 @@ impl StudioApp {
                 self.set_toast("Configurações salvas e aplicadas ao vivo!");
                 true
             }
-            (e1, e2, e3, e4) => {
+            (e1, e2, e3, e3b, e4) => {
                 self.set_toast(format!(
-                    "Erro ao salvar: {:?} {:?} {:?} {:?}",
+                    "Erro ao salvar: {:?} {:?} {:?} {:?} {:?}",
                     e1.err(),
                     e2.err(),
                     e3.err(),
+                    e3b.err(),
                     e4.err()
                 ));
                 false
@@ -473,6 +482,12 @@ impl StudioApp {
                 self.ollama_test_rx = None;
             }
         }
+        if let Some(ref rx) = self.provider_test_rx {
+            if let Ok((idx, msg)) = rx.try_recv() {
+                self.provider_test_status = Some((idx, msg));
+                self.provider_test_rx = None;
+            }
+        }
         if let Some(ref rx) = self.city_search_rx {
             if let Ok(res) = rx.try_recv() {
                 match res {
@@ -503,6 +518,23 @@ impl StudioApp {
         std::thread::spawn(move || {
             let res = test_and_list_ollama_models(&url);
             let _ = tx.send(res);
+        });
+    }
+
+    fn trigger_provider_test(&mut self, idx: usize) {
+        let Some(provider) = self.ai_config.ai_providers.get(idx).cloned() else {
+            return;
+        };
+        let timeout_secs = self.ai_config.ai_timeout_seconds.clamp(1, 30) as u64;
+        let max_tokens = self.ai_config.ai_max_tokens.clamp(16, 128);
+        let temperature = self.ai_config.ai_temperature;
+        let (tx, rx) = mpsc::channel();
+        self.provider_test_rx = Some(rx);
+        self.provider_test_status = Some((idx, "Testando /chat/completions...".into()));
+        std::thread::spawn(move || {
+            let msg =
+                test_openai_provider_blocking(&provider, max_tokens, temperature, timeout_secs);
+            let _ = tx.send((idx, msg));
         });
     }
 
@@ -1188,59 +1220,60 @@ impl StudioApp {
     fn tab_ai_config(&mut self, ui: &mut egui::Ui) {
         section_title(
             ui,
-            "Ollama & IA Local (conf/ai_config.properties)",
+            "IA Unificada (OpenAI /chat/completions — Multi-Provedor com Fallback)",
             &self.theme,
         );
         let theme_copy = self.theme.clone();
         let mut do_test_ollama = false;
         let mut do_reconnect_ollama = false;
+        let mut test_provider_idx: Option<usize> = None;
+        let mut move_up_idx: Option<usize> = None;
+        let mut move_down_idx: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
         let installed_snapshot = self.installed_models.clone();
+        let p_status = self.provider_test_status.clone();
+
         card(ui, &theme_copy, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.ai_config.enabled, "Ativar cérebro IA (Ollama)");
-                if ui.button("Perfil: Ollama Local").clicked() {
-                    self.ai_config.enabled = true;
-                    self.ai_config.ollama_url = "http://127.0.0.1:11434".into();
+                ui.checkbox(&mut self.ai_config.enabled, "Ativar cérebro IA");
+                if ui.button("Detectar modelos Ollama").clicked() {
+                    do_test_ollama = true;
                 }
-                if ui.button("Perfil: Clássico (sem IA)").clicked() {
-                    self.ai_config.enabled = false;
+                if ui.button("Reconectar no mascote").clicked() {
+                    do_reconnect_ollama = true;
+                }
+                if let Some(ref status) = self.ollama_test_status {
+                    ui.label(RichText::new(status).strong());
                 }
             });
-            ui.add_space(4.0);
-            form_grid(ui, "ollama_main_grid", |ui| {
-                ui.label("URL do Ollama:");
-                styled_text_edit(
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                num_field(
                     ui,
-                    &mut self.ai_config.ollama_url,
-                    "http://127.0.0.1:11434",
-                    380.0,
+                    "Cooldown",
+                    egui::DragValue::new(&mut self.ai_config.cooldown_seconds)
+                        .range(5..=3600)
+                        .suffix(" s"),
                 );
-                ui.end_row();
-
-                ui.label("Modelo:");
-                ui.horizontal(|ui| {
-                    if !installed_snapshot.is_empty() {
-                        egui::ComboBox::from_id_salt("ollama_model_combo")
-                            .selected_text("Escolher...")
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for m in &installed_snapshot {
-                                    ui.selectable_value(&mut self.ai_config.model, m.clone(), m);
-                                }
-                            });
-                    }
-                    let mw = if installed_snapshot.is_empty() {
-                        380.0
-                    } else {
-                        240.0
-                    };
-                    styled_text_edit(ui, &mut self.ai_config.model, "qwen2.5:0.5b", mw);
-                });
-                ui.end_row();
-
-                ui.label("Keep-Alive:");
-                styled_text_edit(ui, &mut self.ai_config.keep_alive, "5m", 160.0);
-                ui.end_row();
+                num_field(
+                    ui,
+                    "Timeout",
+                    egui::DragValue::new(&mut self.ai_config.ai_timeout_seconds)
+                        .range(1..=60)
+                        .suffix(" s"),
+                );
+                num_field(
+                    ui,
+                    "Max tokens",
+                    egui::DragValue::new(&mut self.ai_config.ai_max_tokens).range(16..=512),
+                );
+                num_field(
+                    ui,
+                    "Temperatura",
+                    egui::DragValue::new(&mut self.ai_config.ai_temperature)
+                        .range(0.0..=2.0)
+                        .speed(0.05),
+                );
             });
             ui.add_space(6.0);
             ui.label(
@@ -1256,43 +1289,165 @@ impl StudioApp {
                 4,
             );
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                num_field(
-                    ui,
-                    "num_ctx",
-                    egui::DragValue::new(&mut self.ai_config.num_ctx).range(128..=4096),
-                );
-                num_field(
-                    ui,
-                    "num_predict",
-                    egui::DragValue::new(&mut self.ai_config.num_predict).range(16..=256),
-                );
-                num_field(
-                    ui,
-                    "threads",
-                    egui::DragValue::new(&mut self.ai_config.num_thread).range(1..=8),
-                );
-                num_field(
-                    ui,
-                    "timeout",
-                    egui::DragValue::new(&mut self.ai_config.startup_timeout_seconds)
-                        .range(2..=30)
-                        .suffix(" s"),
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Detectar modelos / Testar Ollama").clicked() {
-                    do_test_ollama = true;
-                }
-                if ui.button("Reconectar no mascote").clicked() {
-                    do_reconnect_ollama = true;
-                }
-                if let Some(ref status) = self.ollama_test_status {
-                    ui.label(RichText::new(status).strong());
-                }
-            });
+            ui.label(
+                RichText::new(format!(
+                    "Arquivo de provedores: {}  (suporta comentários // e variáveis env:NOME_DA_VAR)",
+                    self.ai_config.ai_providers_file
+                ))
+                .size(12.0),
+            );
         });
+
+        ui.add_space(12.0);
+        section_title(
+            ui,
+            "Lista Ordenada de Provedores (Fallback Automático)",
+            &self.theme,
+        );
+        card(ui, &theme_copy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Adicionar preset:").strong());
+                if ui.button("+ Gemini (AI Studio)").clicked() {
+                    self.ai_config
+                        .ai_providers
+                        .push(AiProviderConfig::preset_gemini());
+                }
+                if ui.button("+ OpenRouter").clicked() {
+                    self.ai_config
+                        .ai_providers
+                        .push(AiProviderConfig::preset_openrouter());
+                }
+                if ui.button("+ Groq").clicked() {
+                    self.ai_config
+                        .ai_providers
+                        .push(AiProviderConfig::preset_groq());
+                }
+                if ui.button("+ Cerebras").clicked() {
+                    self.ai_config
+                        .ai_providers
+                        .push(AiProviderConfig::preset_cerebras());
+                }
+                if ui.button("+ Ollama Local").clicked() {
+                    self.ai_config
+                        .ai_providers
+                        .push(AiProviderConfig::preset_ollama(&self.ai_config.model));
+                }
+            });
+            ui.add_space(8.0);
+
+            let total = self.ai_config.ai_providers.len();
+            for (idx, provider) in self.ai_config.ai_providers.iter_mut().enumerate() {
+                egui::Frame::default()
+                    .fill(to_c32(theme_copy.secondary2))
+                    .stroke(Stroke::new(1.0, to_c32(theme_copy.secondary1)))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("#{}", idx + 1))
+                                    .strong()
+                                    .color(to_c32(theme_copy.primary1)),
+                            );
+                            ui.checkbox(&mut provider.enabled, "Ativo");
+                            ui.label(RichText::new(provider.api_key_status_label()).size(12.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Remover").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                    if ui.button("Testar").clicked() {
+                                        test_provider_idx = Some(idx);
+                                    }
+                                    if idx + 1 < total && ui.button("↓").clicked() {
+                                        move_down_idx = Some(idx);
+                                    }
+                                    if idx > 0 && ui.button("↑").clicked() {
+                                        move_up_idx = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        form_grid(ui, &format!("provider_grid_{idx}"), |ui| {
+                            ui.label("Nome:");
+                            styled_text_edit(
+                                ui,
+                                &mut provider.name,
+                                "ex: gemini, groq, ollama",
+                                240.0,
+                            );
+                            ui.end_row();
+
+                            ui.label("Base URL:");
+                            let url_w = (ui.available_width() - 8.0).max(260.0);
+                            styled_text_edit(
+                                ui,
+                                &mut provider.base_url,
+                                "https://.../chat/completions",
+                                url_w,
+                            );
+                            ui.end_row();
+
+                            ui.label("Modelo:");
+                            ui.horizontal(|ui| {
+                                if provider.is_local() && !installed_snapshot.is_empty() {
+                                    egui::ComboBox::from_id_salt(format!("prov_model_{idx}"))
+                                        .selected_text("Modelos...")
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            for m in &installed_snapshot {
+                                                ui.selectable_value(
+                                                    &mut provider.model,
+                                                    m.clone(),
+                                                    m,
+                                                );
+                                            }
+                                        });
+                                }
+                                let mw = if provider.is_local() && !installed_snapshot.is_empty() {
+                                    220.0
+                                } else {
+                                    320.0
+                                };
+                                styled_text_edit(ui, &mut provider.model, "qwen2.5:0.5b", mw);
+                            });
+                            ui.end_row();
+
+                            ui.label("API Key (ou env:VAR):");
+                            styled_text_edit(
+                                ui,
+                                &mut provider.api_key,
+                                "Vazio para local, ou env:GEMINI_API_KEY",
+                                320.0,
+                            );
+                            ui.end_row();
+                        });
+                        if let Some((sidx, ref smsg)) = p_status {
+                            if sidx == idx {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(smsg).strong());
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        });
+
+        if let Some(i) = move_up_idx {
+            self.ai_config.ai_providers.swap(i, i - 1);
+        }
+        if let Some(i) = move_down_idx {
+            self.ai_config.ai_providers.swap(i, i + 1);
+        }
+        if let Some(i) = remove_idx {
+            self.ai_config.ai_providers.remove(i);
+        }
+        if let Some(i) = test_provider_idx {
+            self.trigger_provider_test(i);
+        }
         if do_test_ollama {
             self.trigger_ollama_test();
         }
@@ -1323,13 +1478,6 @@ impl StudioApp {
                     "Duração balão",
                     egui::DragValue::new(&mut self.ai_config.bubble_duration_seconds)
                         .range(3..=20)
-                        .suffix(" s"),
-                );
-                num_field(
-                    ui,
-                    "Cooldown IA",
-                    egui::DragValue::new(&mut self.ai_config.cooldown_seconds)
-                        .range(10..=3600)
                         .suffix(" s"),
                 );
                 num_field(
@@ -2170,6 +2318,43 @@ fn test_and_list_ollama_models(base_url: &str) -> (String, Vec<String>) {
         format!("Online! ({} modelo(s) encontrado(s))", models.len()),
         models,
     )
+}
+
+fn test_openai_provider_blocking(
+    provider: &AiProviderConfig,
+    max_tokens: i32,
+    temperature: f32,
+    timeout_secs: u64,
+) -> String {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return format!("Erro runtime: {e}"),
+    };
+    rt.block_on(async move {
+        let client = OpenAiCompatibleClient::new();
+        let eff_timeout = provider
+            .timeout_seconds
+            .unwrap_or(timeout_secs as i32)
+            .clamp(1, 120) as u64;
+        match client
+            .chat_completion(
+                provider,
+                None,
+                "Responda apenas no formato WAVE|Oi!",
+                "Diga oi em uma frase curta.",
+                max_tokens,
+                temperature,
+                Duration::from_secs(eff_timeout),
+            )
+            .await
+        {
+            Ok(reply) => format!("OK ({}): {}", reply.model, reply.content),
+            Err(err) => format!("Falha: {err}"),
+        }
+    })
 }
 
 fn search_city_blocking(query: &str) -> Result<Vec<GeoLocation>, String> {

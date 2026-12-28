@@ -15,7 +15,7 @@ use asuna_core::{
     WeatherCondition, DEFAULT_SYSTEM_PROMPT,
 };
 use asuna_engine::{load_sprite_sheet_grid, MascotConfig};
-use asuna_integrations::{LolGameStateTracker, OllamaManager};
+use asuna_integrations::{LlmService, LolGameStateTracker};
 use asuna_win32::{
     attach_parent_console, classify, normalize_app_name, MediaSessionProvider, NativeWindowApi,
     PointerProvider, WindowsNativeWindowApi, WindowsPointerProvider, WindowsSmtcMediaProvider,
@@ -181,7 +181,7 @@ fn init_tracing() {
 }
 
 fn run_check_config(base_dir: &Path) -> ExitCode {
-    let config = AiConfig::load_from_path(&base_dir.join(asuna_core::DEFAULT_CONFIG_PATH));
+    let config = AiConfig::load_from_base_dir(base_dir);
     let messages = AiMessages::load_from_base_dir(base_dir);
     let mood = MoodSchedule::load(
         base_dir.join(&config.mood_schedule_file),
@@ -203,9 +203,25 @@ fn run_check_config(base_dir: &Path) -> ExitCode {
         settings.display_app_title()
     );
     println!(
-        "Config AI     : enabled={}, model={}, url={}",
-        config.enabled, config.model, config.ollama_url
+        "Config AI     : enabled={}, cooldown={}s, timeout={}s, max_tokens={}, temp={:.2}, providers_file={}",
+        config.enabled,
+        config.cooldown_seconds,
+        config.ai_timeout_seconds,
+        config.ai_max_tokens,
+        config.ai_temperature,
+        config.ai_providers_file
     );
+    for (idx, p) in config.ai_providers.iter().enumerate() {
+        println!(
+            "  Provider #{:<2}: [{}] {} | model={} | url={} | {}",
+            idx + 1,
+            if p.enabled { "ON " } else { "OFF" },
+            p.name,
+            p.model,
+            p.base_url,
+            p.api_key_status_label()
+        );
+    }
     println!(
         "Integrações   : lol={}, media={}, webhook_port={}, weather={}, cursor={}",
         config.lol_enabled,
@@ -312,7 +328,7 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
     };
 
     runtime.block_on(async {
-        let config = AiConfig::load_from_path(&base_dir.join(asuna_core::DEFAULT_CONFIG_PATH));
+        let config = AiConfig::load_from_base_dir(base_dir);
         let messages = AiMessages::load_from_base_dir(base_dir);
 
         println!("=== Teste de Integração AI + LoL — Shimeji-Asuna (Rust) ===");
@@ -331,19 +347,21 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
         println!("Recomendação  : {}", eval.recommendation);
         println!("Resumo offline: {}", eval.offline_summary);
 
-        let manager = OllamaManager::new(config);
-        let init = manager.initialize().await;
+        let service = LlmService::new(config);
+        let init = service.initialize().await;
         println!(
-            "Ollama init   : {:?} (started_server={}) — {}",
-            init.status, init.started_server, init.detail
+            "LLM init      : {:?} (started_local={}) — {}",
+            init.status, init.started_local_server, init.detail
         );
 
         if init.is_ok() {
-            match manager.ask(DEFAULT_SYSTEM_PROMPT, &eval.prompt_line).await {
-                Ok(raw) => {
-                    let parsed = parse_action_and_text(Some(&raw), &messages);
+            match service.ask(DEFAULT_SYSTEM_PROMPT, &eval.prompt_line).await {
+                Ok(reply) => {
+                    let parsed = parse_action_and_text(Some(&reply.content), &messages);
                     println!(
-                        "Ollama reply  : action={:?} ('{}'), valid={}, text='{}'",
+                        "LLM reply     : provider='{}', model='{}', action={:?} ('{}'), valid={}, text='{}'",
+                        reply.provider_name,
+                        reply.model,
                         parsed.action,
                         parsed.action.behavior_name(),
                         parsed.valid_format,
@@ -351,16 +369,14 @@ fn run_test_ai(base_dir: &Path) -> ExitCode {
                     );
                 }
                 Err(err) => {
-                    println!("Ollama query  : erro ({err}) — usando resumo offline acima.");
+                    println!("LLM query     : erro ({err}) — usando resumo offline acima.");
                 }
             }
         } else {
-            println!(
-                "Ollama query  : pulado (servidor indisponível/desativado ou modelo ausente)."
-            );
+            println!("LLM query     : pulado (nenhum provedor disponível ou IA desativada).");
         }
 
-        manager.shutdown();
+        service.shutdown();
         ExitCode::SUCCESS
     })
 }

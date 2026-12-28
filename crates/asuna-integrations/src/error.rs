@@ -28,4 +28,12 @@ pub enum IntegrationError {
     /// Ollama returned an empty message content string.
     #[error("Empty response from model")]
     EmptyModelResponse,
+
+    /// No enabled AI providers were configured.
+    #[error("No enabled AI providers configured")]
+    NoEnabledProviders,
+
+    /// Every enabled OpenAI-compatible provider failed.
+    #[error("All AI providers failed: {0}")]
+    AllProvidersFailed(String),
 }

@@ -64,9 +64,7 @@ impl HostState {
             &self.base_dir.join(DEFAULT_THEME_PATH),
             &self.settings.theme_preset,
         );
-        self.config = Arc::new(AiConfig::load_from_path(
-            &self.base_dir.join("conf/ai_config.properties"),
-        ));
+        self.config = Arc::new(AiConfig::load_from_base_dir(&self.base_dir));
         self.messages = Arc::new(AiMessages::load_for_language(
             &self.base_dir,
             &self.settings.language,
@@ -132,9 +130,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
     let settings = ShimejiSettings::load_from_path(&base_dir.join(DEFAULT_SETTINGS_PATH));
     let theme =
         ThemeConfig::load_from_path(&base_dir.join(DEFAULT_THEME_PATH), &settings.theme_preset);
-    let config = Arc::new(AiConfig::load_from_path(
-        &base_dir.join("conf/ai_config.properties"),
-    ));
+    let config = Arc::new(AiConfig::load_from_base_dir(base_dir));
     let messages = Arc::new(AiMessages::load_for_language(base_dir, &settings.language));
     let img_root = settings.active_mascot_dir(base_dir);
     let mascot_conf_dir = img_root.join("conf");
@@ -602,7 +598,7 @@ pub fn run_desktop_app(base_dir: &Path) -> ExitCode {
 
 /// Runs a headless end-to-end verification of core + win32 + engine + bridge + UI helpers.
 pub fn run_headless_smoke(base_dir: &Path) -> ExitCode {
-    let config = AiConfig::load_from_path(&base_dir.join("conf/ai_config.properties"));
+    let config = AiConfig::load_from_base_dir(base_dir);
     let messages = AiMessages::load_from_base_dir(base_dir);
     let img_root = base_dir.join("img/Asuna");
     let mascot_cfg = match MascotConfig::load_from_dir(&img_root.join("conf")) {
@@ -699,7 +695,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     use asuna_core::{parse_action_and_text, MoodSchedule, DEFAULT_SYSTEM_PROMPT};
     use asuna_engine::{ActionDef, ActionNode, ALPHA_CUTOFF};
     use asuna_integrations::{
-        parse_open_meteo_json, LocalWebhookServer, LolGameStateTracker, OllamaManager,
+        parse_open_meteo_json, LlmService, LocalWebhookServer, LolGameStateTracker,
     };
     use asuna_ui::{build_context_menu, MenuEntry};
     use asuna_win32::{MediaSessionProvider, WindowsSmtcMediaProvider};
@@ -759,7 +755,7 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
     let mut passed = 0usize;
 
     // [1/9] Config + i18n + Mood + StickyNote + TrashGuard
-    let config = AiConfig::load_from_path(&base_dir.join("conf/ai_config.properties"));
+    let config = AiConfig::load_from_base_dir(base_dir);
     let messages = AiMessages::load_from_base_dir(base_dir);
     let mood = MoodSchedule::load(
         base_dir.join(&config.mood_schedule_file),
@@ -1274,50 +1270,59 @@ pub fn run_validate_all(base_dir: &Path) -> ExitCode {
         passed += 1;
     }
 
-    // [9/9] Live Ollama connectivity & ACTION|PHRASE check
+    // [9/9] Live OpenAI-compatible LLM provider connectivity & ACTION|PHRASE check
     let step9_ok = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt.block_on(async {
-            let mgr = OllamaManager::new(config.clone());
-            let init = mgr.initialize().await;
+            let svc = LlmService::new(config.clone());
+            let init = svc.initialize().await;
             if !init.is_ok() {
                 let detail = format!("indisponível ({:?}): {}", init.status, init.detail);
-                report(9, "Ollama ao vivo", false, &detail);
-                mgr.shutdown();
+                report(9, "LLM ao vivo (/chat/completions)", false, &detail);
+                svc.shutdown();
                 return false;
             }
-            match mgr
+            match svc
                 .ask(
                     DEFAULT_SYSTEM_PROMPT,
                     "Say a short friendly greeting in Portuguese in ACTION|PHRASE format.",
                 )
                 .await
             {
-                Ok(raw) => {
-                    let parsed = parse_action_and_text(Some(&raw), &messages);
+                Ok(reply) => {
+                    let parsed = parse_action_and_text(Some(&reply.content), &messages);
                     let detail = format!(
-                        "action={:?}, valid={}, text='{}'",
-                        parsed.action, parsed.valid_format, parsed.text
+                        "provider='{}', model='{}', action={:?}, valid={}, text='{}'",
+                        reply.provider_name,
+                        reply.model,
+                        parsed.action,
+                        parsed.valid_format,
+                        parsed.text
                     );
-                    report(9, "Ollama ao vivo", true, &detail);
-                    mgr.shutdown();
+                    report(9, "LLM ao vivo (/chat/completions)", true, &detail);
+                    svc.shutdown();
                     true
                 }
                 Err(err) => {
                     report(
                         9,
-                        "Ollama ao vivo",
+                        "LLM ao vivo (/chat/completions)",
                         false,
                         &format!("erro na consulta: {err}"),
                     );
-                    mgr.shutdown();
+                    svc.shutdown();
                     false
                 }
             }
         }),
-        Err(err) => report(9, "Ollama ao vivo", false, &format!("tokio error: {err}")),
+        Err(err) => report(
+            9,
+            "LLM ao vivo (/chat/completions)",
+            false,
+            &format!("tokio error: {err}"),
+        ),
     };
     if step9_ok {
         passed += 1;
