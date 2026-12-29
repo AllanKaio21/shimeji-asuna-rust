@@ -1,6 +1,6 @@
 # Third-Party Notices & Attributions
 
-This repository (`shimeji-asuna-rust`) is an **unofficial, independent Rust reimplementation** of a desktop mascot application inspired by **Shimeji** and **Shimeji-ee**. It is **not affiliated with, endorsed by, or officially connected to** the original Shimeji / Shimeji-ee authors or the copyright/trademark holders of any depicted character.
+This repository (`shimeji-asuna-rust`) is an **unofficial, independent Rust reimplementation** of a desktop mascot application inspired by **Shimeji** and **Shimeji-ee**. It is **not affiliated with, endorsed by, or officially connected to** the original Shimeji / Shimeji-ee authors, *Sword Art Online*, *MiSide*, or their respective copyright and trademark holders.
 
 ---
 
@@ -45,6 +45,8 @@ The original Java `licence.txt` also listed two Java-specific dependencies that 
 
 ---
 
-## 4. Character Assets & Trademarks
+## 4. Character Assets & Disclaimer
 
-All character artwork, sprites, and icons (including `img/` and `asuna.ico`) are **excluded from the repository's MIT License**. Rights, copyrights, and trademarks for any third-party character depicted belong strictly to their respective owners.
+The mascot, sprites, and icons (including `img/` and `asuna.ico`) depict an **original AI-generated character** created using the designs of Asuna (*Sword Art Online*) and Mita (*MiSide*) solely as visual reference and inspiration. The character is **not** Asuna from *Sword Art Online* nor Mita from *MiSide*, and this project has **no affiliation** with *Sword Art Online*, *MiSide*, or their respective copyright and trademark holders.
+
+These character assets and sprites are **excluded from the repository's MIT License**, which covers strictly the Rust source code (`crates/`), build scripts, and project documentation.

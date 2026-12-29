@@ -2,7 +2,7 @@
 
 Mascote de desktop nativo para Windows reescrito em **Rust**, inspirado no conceito clássico de **Shimeji / Shimeji-ee** (sem JVM), com interface transparente `UpdateLayeredWindow`, painel de configurações em `egui`, suporte multi-provedor a APIs de IA compatíveis com OpenAI (`/chat/completions`) e integrações locais para Windows.
 
-> **Aviso de não afiliação:** este é um projeto independente e não oficial, sem afiliação com os autores originais de Shimeji / Shimeji-ee nem com os detentores de direitos autorais/marcas de qualquer personagem representado.
+> **Aviso sobre personagem e afiliação:** este é um projeto independente e não oficial. A mascote e os sprites representam uma **personagem original gerada por IA**, usando o design de Asuna (*Sword Art Online*) e Mita (*MiSide*) apenas como referência/inspiração visual — ela **não** é a Asuna de *Sword Art Online* nem a Mita de *MiSide*. Não há afiliação com os autores originais de Shimeji / Shimeji-ee, *Sword Art Online*, *MiSide* ou seus respectivos detentores de direitos e marcas.
 
 ## Prévia visual
 
@@ -98,7 +98,12 @@ cargo test --workspace
 - Melhorias de formato/comportamento **Shimeji-ee** por **Shimeji-ee Group**, **Kilkakon** (`https://kilkakon.com`) e contribuições de **TigerHix**.
 - Consulte [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) para os avisos completos de terceiros e diferenças em relação às bibliotecas da versão Java original.
 
-## Licença e assets de terceiros
+## Autor e contato
+
+- **GitHub:** https://github.com/AllanKaio21
+- **Portfólio:** https://devallan.com.br
+
+## Licença e assets / personagem
 
 - O código-fonte Rust em `crates/`, scripts de build e documentação deste repositório são licenciados sob a **Licença MIT** — veja [LICENSE](LICENSE).
-- A Licença MIT **não cobre** sprites, ilustrações, ícones ou marcas de personagens de terceiros (incluindo `img/` e `asuna.ico`), cujos direitos pertencem exclusivamente aos respectivos titulares.
+- A Licença MIT **não cobre** a personagem, os sprites ou os ícones (`img/` e `asuna.ico`). Eles representam uma **personagem original gerada por IA**, inspirada em referências visuais de Asuna (*Sword Art Online*) e Mita (*MiSide*), sem afiliação com *Sword Art Online*, *MiSide* ou seus respectivos detentores.

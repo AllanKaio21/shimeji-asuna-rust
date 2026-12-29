@@ -22,17 +22,21 @@ SOFTWARE.
 
 ------------------------------------------------------------------------
 
-Scope & Third-Party Assets Notice
+Scope & Character Assets Notice
 
 The MIT License above applies strictly to the original Rust source code
 (crates/), build scripts, and project documentation authored for
 shimeji-asuna-rust.
 
-It does NOT cover third-party character assets, artwork, sprites, icons, or
-trademarks (including files under img/ and asuna.ico). All rights to those
-assets and characters remain exclusively with their respective copyright and
-trademark holders.
+It does NOT cover the character design, sprites, or icons (including files
+under img/ and asuna.ico).
 
-Inspiration, compatibility formats, and third-party attributions for the
-original Shimeji and Shimeji-ee projects are documented in
-THIRD_PARTY_NOTICES.md.
+The mascot and sprites depict an original AI-generated character created
+using visual elements of Asuna (Sword Art Online) and Mita (MiSide) solely
+as reference and inspiration. It is NOT Asuna from Sword Art Online nor
+Mita from MiSide, and this project has no affiliation with, endorsement by,
+or official connection to Sword Art Online, MiSide, or their respective
+copyright and trademark holders.
+
+Compatibility formats and attributions for the original Shimeji and
+Shimeji-ee projects are documented in THIRD_PARTY_NOTICES.md.
