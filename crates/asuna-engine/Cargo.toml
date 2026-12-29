@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "XML mascot engine, 2D desktop physics, sprite slicing, and custom behaviors for Shimeji-Asuna"
+repository.workspace = true
 
 [dependencies]
 asuna-core = { path = "../asuna-core" }

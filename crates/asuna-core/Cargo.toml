@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Core configuration, i18n, geometry, mood schedule, and safety guards for Shimeji-Asuna (Rust)"
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true

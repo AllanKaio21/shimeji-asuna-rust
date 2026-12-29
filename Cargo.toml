@@ -14,7 +14,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 authors = ["AllanKaio21"]
-license = "Zlib"
+license = "MIT"
+repository = "https://github.com/AllanKaio21/shimeji-asuna-rust"
+homepage = "https://github.com/AllanKaio21/shimeji-asuna-rust"
+readme = "README.md"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

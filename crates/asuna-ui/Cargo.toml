@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Transparent Win32 layered mascot windows, speech bubbles, tray menu, OLE drag-and-drop, and egui Settings Studio"
+repository.workspace = true
 
 [dependencies]
 ab_glyph.workspace = true

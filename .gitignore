@@ -1,8 +1,30 @@
-/target
-/legacy
+# Rust build outputs (Cargo.lock is intentionally tracked for binary builds)
+/target/
+**/*.rs.bk
 *.pdb
-*.log
-conf/sticky_note.json
+
+# Local reference & runtime files
+/legacy/
 conf/ai_providers.json
+conf/sticky_note.json
+
+# Secrets & environment files
+.env
+.env.*
+
+# Logs, backups & temporary files
+*.log
+*.bak
+*.orig
+*.tmp
+*_old.*
+*~
+
+# OS & IDE files
 .DS_Store
 Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

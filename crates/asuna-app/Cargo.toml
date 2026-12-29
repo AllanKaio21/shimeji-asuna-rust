@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Native Windows desktop mascot application and CLI diagnostics for Shimeji-Asuna (Rust)"
+repository.workspace = true
 
 [[bin]]
 name = "shimeji"

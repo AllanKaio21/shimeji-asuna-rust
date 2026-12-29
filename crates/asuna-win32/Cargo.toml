@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Native Windows integrations (active window tracking, WinRT SMTC media, Recycle Bin, cursor, and startup)"
+repository.workspace = true
 
 [dependencies]
 asuna-core = { path = "../asuna-core" }
